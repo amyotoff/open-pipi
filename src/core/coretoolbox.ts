@@ -73,6 +73,7 @@ const PRIMITIVE_TEMPLATES: EntryTemplate<CorePrimitiveId>[] = [
             'shopping_add',
             'shopping_list',
             'shopping_complete',
+            'shopping_complete_all',
             'shopping_remove',
             'reminder_set',
             'reminder_list',
@@ -259,6 +260,7 @@ export const CORE_TOOLBOX_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                         'add_shopping_item',
                         'list_shopping_items',
                         'complete_shopping_item',
+                        'complete_all_shopping_items',
                         'remove_shopping_item',
                         'set_reminder',
                         'list_reminders',
@@ -270,9 +272,13 @@ export const CORE_TOOLBOX_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                         'run_task',
                         'cancel_task',
                     ],
-                    description: 'What shopping or scheduling action to perform.',
+                    description:
+                        'Shopping or scheduling action. Use complete_all_shopping_items only when explicitly asked to mark everything bought.',
                 },
-                item: { type: Type.STRING, description: 'Shopping item to buy.' },
+                item: {
+                    type: Type.STRING,
+                    description: 'Shopping item to add, or its exact name for complete/remove when item_id is omitted.',
+                },
                 quantity: { type: Type.STRING, description: 'Optional shopping quantity or pack size.' },
                 item_id: { type: Type.INTEGER, description: 'Shopping item ID for complete/remove.' },
                 content: { type: Type.STRING, description: 'Reminder content.' },
@@ -687,26 +693,20 @@ async function handleAutomationsTool(
     if (operation === 'list_shopping_items') {
         return routeTool(handlers, 'shopping_list', {}, context, 'Shopping list is not available in this space.');
     }
-    if (operation === 'complete_shopping_item') {
-        if (typeof args?.item_id !== 'number') {
-            return '[TOOL_RESULT] complete_shopping_item requires numeric item_id.';
-        }
+    if (operation === 'complete_shopping_item' || operation === 'remove_shopping_item') {
         return routeTool(
             handlers,
-            'shopping_complete',
-            { item_id: args.item_id },
+            operation === 'complete_shopping_item' ? 'shopping_complete' : 'shopping_remove',
+            { item_id: args.item_id, item: args.item },
             context,
             'Shopping list is not available in this space.'
         );
     }
-    if (operation === 'remove_shopping_item') {
-        if (typeof args?.item_id !== 'number') {
-            return '[TOOL_RESULT] remove_shopping_item requires numeric item_id.';
-        }
+    if (operation === 'complete_all_shopping_items') {
         return routeTool(
             handlers,
-            'shopping_remove',
-            { item_id: args.item_id },
+            'shopping_complete_all',
+            {},
             context,
             'Shopping list is not available in this space.'
         );
