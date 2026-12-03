@@ -207,6 +207,19 @@ describe('LLM gateway contract', () => {
         }
     );
 
+    it('sends OGG audio to Gemini without function declarations', async () => {
+        respond({ candidates: [{ content: { parts: [{ text: 'Do not delete it.' }] }, finishReason: 'STOP' }] });
+        const audio = { data: 'T2dnUw==', mimeType: 'audio/ogg' };
+        const result = await generateLLM({
+            model: 'test-model',
+            provider: 'gemini',
+            messages: [{ role: 'user', content: 'Transcribe.', audio }],
+        });
+        expect(sent().contents[0].parts[1]).toEqual({ inlineData: audio });
+        expect(sent().tools).toBeUndefined();
+        expect(result.text).toBe('Do not delete it.');
+    });
+
     it('does not send unsupported sampling parameters to direct OpenAI reasoning models', async () => {
         respond(chatReply());
         await generateLLM({ ...request, provider: 'openai', model: 'gpt-5', temperature: 0.3, maxTokens: 1024 });

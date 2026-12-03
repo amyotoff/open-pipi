@@ -33,6 +33,8 @@ import type {
 
 /** Comfortably above any photo, far below anything that would strain a Pi. */
 const MAX_INBOUND_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MAX_VOICE_BYTES = 8 * 1024 * 1024;
+const MAX_VOICE_SECONDS = 180;
 
 export class TelegramTransportAdapter implements TransportAdapter {
     readonly name = 'telegram';
@@ -142,10 +144,21 @@ export class TelegramTransportAdapter implements TransportAdapter {
         const fileId = (attachment.metadata as { fileId?: string } | undefined)?.fileId;
         if (!fileId) return null;
 
-        if (attachment.sizeBytes && attachment.sizeBytes > MAX_INBOUND_ATTACHMENT_BYTES) {
+        const voice = attachment.type === 'voice';
+        const duration = attachment.metadata?.duration;
+        if (
+            voice &&
+            (typeof duration !== 'number' ||
+                !Number.isFinite(duration) ||
+                duration <= 0 ||
+                duration > MAX_VOICE_SECONDS)
+        )
+            return null;
+        const limit = voice ? MAX_VOICE_BYTES : MAX_INBOUND_ATTACHMENT_BYTES;
+        if (attachment.sizeBytes && attachment.sizeBytes > limit) {
             logWarn('TELEGRAM', 'attachment_too_large', {
                 size_bytes: attachment.sizeBytes,
-                limit_bytes: MAX_INBOUND_ATTACHMENT_BYTES,
+                limit_bytes: limit,
             });
             return null;
         }
@@ -153,20 +166,42 @@ export class TelegramTransportAdapter implements TransportAdapter {
         const file = await bot.telegram.getFile(fileId);
         if (!file.file_path) return null;
 
-        if (file.file_size && file.file_size > MAX_INBOUND_ATTACHMENT_BYTES) {
+        if (file.file_size && file.file_size > limit) {
             logWarn('TELEGRAM', 'attachment_too_large', {
                 size_bytes: file.file_size,
-                limit_bytes: MAX_INBOUND_ATTACHMENT_BYTES,
+                limit_bytes: limit,
             });
             return null;
         }
 
-        const response = await fetch(`https://api.telegram.org/file/bot${bot.telegram.token}/${file.file_path}`);
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const response = await fetch(`https://api.telegram.org/file/bot${bot.telegram.token}/${file.file_path}`, {
+            signal: AbortSignal.timeout(15000),
+            redirect: 'error',
+        });
+        if (!response.ok || !response.body) return null;
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                length += value.length;
+                if (length > limit) {
+                    await reader.cancel();
+                    return null;
+                }
+                chunks.push(value);
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        if (!length) return null;
+        const buffer = Buffer.concat(chunks, length);
 
         return {
             base64: buffer.toString('base64'),
-            mimeType: file.file_path.endsWith('.png') ? 'image/png' : 'image/jpeg',
+            mimeType: voice ? 'audio/ogg' : file.file_path.endsWith('.png') ? 'image/png' : 'image/jpeg',
         };
     }
 }

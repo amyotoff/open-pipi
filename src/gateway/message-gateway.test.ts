@@ -19,6 +19,7 @@ type LoadOptions = {
     channelMode?: string;
     groupRelevant?: boolean;
     duplicate?: boolean;
+    transcript?: string | null;
     resolvedImage?: { base64: string; mimeType: string } | null;
     unknownEndpoint?: boolean;
     dialogueEvidenceThrows?: boolean;
@@ -28,6 +29,8 @@ async function loadGateway(options: LoadOptions = {}) {
     vi.resetModules();
 
     const storeMessage = vi.fn(() => ({ inserted: !options.duplicate }));
+    const updateVoiceTranscript = vi.fn();
+    const transcribeVoice = vi.fn(async () => options.transcript ?? null);
     const getSpace = vi.fn((spaceId: string) => ({
         id: spaceId,
         policy_json: options.spacePolicyJson ?? null,
@@ -61,7 +64,8 @@ async function loadGateway(options: LoadOptions = {}) {
           })
         : vi.fn();
 
-    vi.doMock('../db', () => ({ storeMessage, getSpace, getParticipantIdentity, logEvent }));
+    vi.doMock('../db', () => ({ storeMessage, updateVoiceTranscript, getSpace, getParticipantIdentity, logEvent }));
+    vi.doMock('../core/voice-transcription', () => ({ transcribeVoice }));
     vi.doMock('../agents/butler', () => ({ handleButlerMessage, handleButlerPhoto }));
     vi.doMock('../channels/runtime', () => ({ buildChannelPersonId, sendChannelMessageNow: sendChannelMessage }));
     vi.doMock('../config', () => ({
@@ -119,6 +123,8 @@ async function loadGateway(options: LoadOptions = {}) {
         normalizeTelegramMessage,
         mocks: {
             storeMessage,
+            updateVoiceTranscript,
+            transcribeVoice,
             getSpace,
             handleButlerMessage,
             handleButlerPhoto,
@@ -149,8 +155,57 @@ function telegramUpdate(overrides: Record<string, any> = {}) {
 }
 
 afterEach(() => {
+    vi.unstubAllEnvs();
     vi.resetModules();
     vi.clearAllMocks();
+});
+
+describe('gateway: Telegram voice', () => {
+    const voice = { file_id: 'audio-1', duration: 12 };
+
+    it.each(['private', 'supergroup'])('routes a transcript once in a %s chat', async (type) => {
+        vi.stubEnv('PIPI_TELEGRAM_VOICE_MODEL', 'test-model');
+        vi.stubEnv('GEMINI_API_KEY', 'test-key');
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({
+            isHouseholdChat: true,
+            transcript: 'PiPi, help me plan.',
+        });
+        const message = normalizeTelegramMessage(
+            telegramUpdate({
+                chat: { id: 123, type },
+                message: { message_id: 1, voice },
+            })
+        )!;
+        mocks.storeMessage.mockReturnValueOnce({ inserted: true }).mockReturnValueOnce({ inserted: false });
+
+        await handleIncoming(message);
+        await handleIncoming(message);
+
+        expect(mocks.resolveAttachment).toHaveBeenCalledTimes(1);
+        expect(mocks.transcribeVoice).toHaveBeenCalledTimes(1);
+        expect(mocks.updateVoiceTranscript).toHaveBeenCalledWith(message.id, 'PiPi, help me plan.');
+        expect(mocks.handleButlerMessage).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ text: 'PiPi, help me plan.' })
+        );
+    });
+
+    it('never sends a failed transcription to the assistant', async () => {
+        vi.stubEnv('PIPI_TELEGRAM_VOICE_MODEL', 'test-model');
+        vi.stubEnv('GEMINI_API_KEY', 'test-key');
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway();
+        await handleIncoming(normalizeTelegramMessage(telegramUpdate({ message: { message_id: 1, voice } }))!);
+        expect(mocks.transcribeVoice).toHaveBeenCalledTimes(1);
+        expect(mocks.handleButlerMessage).not.toHaveBeenCalled();
+        expect(mocks.sendChannelMessage).toHaveBeenCalledWith('telegram', '123', expect.stringContaining('No action'));
+    });
+
+    it('does not download voice from an unapproved sender', async () => {
+        vi.stubEnv('PIPI_TELEGRAM_VOICE_MODEL', 'test-model');
+        vi.stubEnv('GEMINI_API_KEY', 'test-key');
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ isOwner: false });
+        await handleIncoming(normalizeTelegramMessage(telegramUpdate({ message: { message_id: 1, voice } }))!);
+        expect(mocks.resolveAttachment).not.toHaveBeenCalled();
+    });
 });
 
 describe('gateway: direct chats', () => {

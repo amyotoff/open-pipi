@@ -139,6 +139,11 @@ setup or manage the current installation.
 
 Image analysis and web search may need additional [provider configuration](docs/llm-gateway.md).
 
+Telegram voice messages are opt-in. Set `PIPI_TELEGRAM_VOICE_MODEL` to an audio-capable
+Gemini model and configure `GEMINI_API_KEY` to send voice audio to Gemini for transcription.
+Approved senders can submit recordings up to 3 minutes and 8 MiB in supported chats.
+Transcripts are stored in conversation history and follow the same routing and approvals as text.
+
 Language, time zone, a few facts about you, and a current task are optional. Private context is
 saved only when you choose to save it; changes made while PiPi is running apply after restart.
 Tell PiPi how to change its tone and standing rules in conversation. Use `/pack` to see installed

@@ -35,6 +35,7 @@ export interface LLMMessage {
     role: 'system' | 'user' | 'assistant' | 'tool';
     content: string;
     images?: Array<{ data: string; mimeType: string }>;
+    audio?: { data: string; mimeType: string };
     toolCalls?: LLMToolCall[];
     toolCallId?: string;
     toolName?: string;
