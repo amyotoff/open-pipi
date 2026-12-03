@@ -729,6 +729,47 @@ describe('core/llm tool-loop completion', () => {
         expect(mod.sendContextMessage).not.toHaveBeenCalled();
     });
 
+    it('keeps scheduled long-running tools silent when the review chooses NO_SEND', async () => {
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce(toolCall(1, 'web'))
+            .mockResolvedValueOnce({ toolCalls: [], text: '[NO_SEND]' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name: 'web' }],
+            toolResults: { web: '[TOOL_RESULT] No material change.' },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Review the space.' }], {
+            userId: 'system_cron',
+            scheduledInitiative: { interrupted: () => false },
+        });
+
+        expect(result).toEqual({ text: '[NO_SEND]' });
+        expect(mod.executeToolCall).toHaveBeenCalledTimes(1);
+        expect(mod.sendContextTyping).not.toHaveBeenCalled();
+    });
+
+    it('does not retry the provider after an interrupted scheduled request fails', async () => {
+        let interrupted = false;
+        const generateLLM = vi.fn(async () => {
+            interrupted = true;
+            throw new Error('upstream request failed');
+        });
+        const mod = await loadLlm({ advisorEnabled: false, generateLLM, ollamaHealthy: true });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Review the space.' }], {
+            userId: 'system_cron',
+            scheduledInitiative: { interrupted: () => interrupted },
+        });
+
+        expect(result).toEqual({ text: '', suppressed: 'foreground-turn' });
+        expect(generateLLM).toHaveBeenCalledTimes(1);
+        expect(mod.executeToolCall).not.toHaveBeenCalled();
+        expect(mod.sendContextTyping).not.toHaveBeenCalled();
+    });
+
     it('emits each daily cost warning tier at most once per process day', async () => {
         vi.useFakeTimers();
         try {
