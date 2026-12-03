@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeChannelRuntimeMock } from '../test-helpers/channel-runtime-mock';
+import type { ReviewDetails } from './initiative-receipt';
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -11,7 +12,9 @@ async function loadTasksModule(timeZone?: string) {
         DATA_DIR: `/tmp/open-pipi-tasks-${Date.now()}`,
     };
 
-    const handleButlerMessage = vi.fn(async () => undefined);
+    const handleButlerMessage = vi
+        .fn<typeof import('../agents/butler').handleButlerMessage>()
+        .mockResolvedValue({ status: 'no_send' });
     const sendMessageToChat = vi.fn(async () => undefined);
 
     vi.doMock('../agents/butler', () => ({ handleButlerMessage }));
@@ -30,6 +33,16 @@ async function loadTasksModule(timeZone?: string) {
     return { db, tasks, mocks: { handleButlerMessage, sendMessageToChat } };
 }
 
+function getInitiativeReviews(db: typeof import('../db'), spaceId: string): ReviewDetails[] {
+    const rows = db
+        .getDb()
+        .prepare(
+            "SELECT details_json FROM timeline_events WHERE space_id = ? AND type = 'heartbeat.review' ORDER BY happened_at"
+        )
+        .all(spaceId) as { details_json: string }[];
+    return rows.map(({ details_json }) => JSON.parse(details_json) as ReviewDetails);
+}
+
 beforeEach(() => {
     process.env = { ...ORIGINAL_ENV };
 });
@@ -41,6 +54,7 @@ afterEach(async () => {
         db.closeDatabase();
     } catch {}
     process.env = { ...ORIGINAL_ENV };
+    vi.doUnmock('./llm');
     vi.restoreAllMocks();
     vi.resetModules();
 });
@@ -49,6 +63,15 @@ describe('core/tasks', () => {
     it('schedules twelve temporary reviews and resumes the local ordinary rhythm after a restart', async () => {
         const { db, tasks, mocks } = await loadTasksModule();
         const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
+        const model = vi.fn<typeof import('./llm').processWithLLM>().mockResolvedValue({ text: '[NO_SEND]' });
+        vi.doMock('./llm', async (importOriginal) => ({
+            ...(await importOriginal<typeof import('./llm')>()),
+            processWithLLM: model,
+        }));
+        const realButler = await vi.importActual<typeof import('../agents/butler')>('../agents/butler');
+        mocks.handleButlerMessage.mockImplementation(async (input) =>
+            input.scheduledInitiative ? realButler.handleButlerMessage(input) : { status: 'no_send' }
+        );
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-12-04T07:55:00Z'));
         const work = db.ensureTelegramSpace('rhythm-work', 'group', 'Work');
@@ -66,24 +89,60 @@ describe('core/tasks', () => {
         });
         expect(temporary.initiative_schedule).toContain('through 2026-12-04 (inclusive)');
         expect(temporary.initiative_schedule).toMatch(/First review back on the ordinary rhythm: .*7 Dec 2026.*09:00/);
-        const scopeCalls = (spaceId: string) => {
-            const taskId = tasks.buildSeededTaskId(spaceId, 'daily_initiative');
-            const calls = mocks.handleButlerMessage.mock.calls as unknown as [{ taskId: string }][];
-            return calls.filter(([input]) => input.taskId === taskId);
-        };
         await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
-        expect(scopeCalls(work.id)).toHaveLength(12);
-        expect(scopeCalls(family.id)).toHaveLength(1);
+        const workReviews = getInitiativeReviews(db, work.id);
+        const familyReviews = getInitiativeReviews(db, family.id);
+        const hourlySlots = Array.from({ length: 12 }, (_, index) => index + 8);
+        expect(workReviews.map(({ slot, outcome, rule, timeZone }) => ({ slot, outcome, rule, timeZone }))).toEqual(
+            hourlySlots.map((hour) => ({
+                slot: `2026-12-04T${String(hour).padStart(2, '0')}:00:00.000Z`,
+                outcome: 'skipped:unchanged',
+                rule: expect.stringMatching(
+                    /^Temporary rhythm: 09:00, .*20:00 on .* through 2026-12-04 \(inclusive\)\.$/
+                ),
+                timeZone: 'Europe/Rome',
+            }))
+        );
+        expect(familyReviews).toEqual([
+            expect.objectContaining({
+                slot: '2026-12-04T15:30:00.000Z',
+                outcome: 'skipped:unchanged',
+                rule: 'Ordinary rhythm: 10:30 on mon, tue, wed, thu, fri.',
+                timeZone: 'America/New_York',
+            }),
+        ]);
+        expect(model).not.toHaveBeenCalled();
+        expect(mocks.handleButlerMessage.mock.calls.some(([input]) => input.scheduledInitiative)).toBe(false);
 
         vi.setSystemTime(new Date('2026-12-07T07:59:00Z'));
+        db.storeMessage({
+            id: 'monday-estimate',
+            space_id: work.id,
+            channel_ref: work.external_ref,
+            sender_id: 'operator',
+            content: 'The new estimate exceeds the approved budget.',
+            timestamp: new Date().toISOString(),
+            is_bot: 0,
+        });
         tasks.ensureDefaultAssistantTasksForActiveSpaces();
         tasks.registerScheduledTasks();
         const schedule = listRitualsForSpace(work.id).find(({ key }) => key === 'initiative')?.initiative_schedule;
         expect(schedule).toMatch(/Next review: .*7 Dec 2026.*09:00.*ordinary rhythm/);
         expect(schedule).not.toContain('Temporary rhythm:');
         await vi.advanceTimersByTimeAsync(60_000);
-        expect(scopeCalls(work.id)).toHaveLength(13);
-        expect(scopeCalls(family.id)).toHaveLength(1);
+        expect(model).toHaveBeenCalledTimes(1);
+        expect(model.mock.calls[0][0].at(-1)?.content).toContain('message:monday-estimate');
+        expect(getInitiativeReviews(db, work.id)).toEqual([
+            ...workReviews,
+            expect.objectContaining({
+                slot: '2026-12-07T08:00:00.000Z',
+                outcome: 'no_send',
+                reasonRef: 'message:monday-estimate',
+                rule: 'Ordinary rhythm: 09:00, 17:00 on mon, tue, wed, thu, fri.',
+                timeZone: 'Europe/Rome',
+            }),
+        ]);
+        expect(getInitiativeReviews(db, family.id)).toEqual(familyReviews);
     });
 
     it('replaces and cancels overrides while preserving initiative and space policy gates', async () => {
@@ -94,8 +153,6 @@ describe('core/tasks', () => {
         const room = db.ensureTelegramSpace('rhythm-replace', 'group', 'Work');
         db.updateSpacePolicy(room.id, { timezone: 'Europe/Rome' });
         const taskId = tasks.buildSeededTaskId(room.id, 'daily_initiative');
-        const calls = mocks.handleButlerMessage.mock.calls as unknown as [{ taskId: string }][];
-        const initiativeRuns = () => calls.filter(([input]) => input.taskId === taskId).length;
 
         configureRitualForSpace(room.id, 'initiative', {
             override: { times_local: ['09:00'], until_date: '2026-12-04' },
@@ -105,13 +162,13 @@ describe('core/tasks', () => {
         });
         expect(replacement.initiative_schedule).toMatch(/Next review: .*11:00.*temporary rhythm/);
         await vi.advanceTimersByTimeAsync(5 * 60_000);
-        expect(initiativeRuns()).toBe(0);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
 
         const ordinary = configureRitualForSpace(room.id, 'initiative', { clear_override: true });
         expect(ordinary.initiative_schedule).toMatch(/Next review: .*10:30.*ordinary rhythm/);
         db.updateSpacePolicy(room.id, { channel_mode: 'off' });
         await vi.advanceTimersByTimeAsync(90 * 60_000);
-        expect(initiativeRuns()).toBe(0);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
 
         db.updateSpacePolicy(room.id, { channel_mode: 'full' });
         configureRitualForSpace(room.id, 'initiative', { enabled: false });
@@ -131,7 +188,14 @@ describe('core/tasks', () => {
         const relocated = listRitualsForSpace(room.id).find(({ key }) => key === 'initiative');
         expect(relocated?.initiative_schedule).toMatch(/Next review: .*4 Dec 2026.*10:30.*Asia\/Tokyo/);
         await vi.advanceTimersByTimeAsync(16 * 60 * 60_000);
-        expect(initiativeRuns()).toBe(1);
+        expect(getInitiativeReviews(db, room.id)).toEqual([
+            expect.objectContaining({
+                slot: '2026-12-04T01:30:00.000Z',
+                outcome: 'skipped:unchanged',
+                timeZone: 'Asia/Tokyo',
+            }),
+        ]);
+        expect(mocks.handleButlerMessage.mock.calls.some(([input]) => input.taskId === taskId)).toBe(false);
     });
 
     it('leaves packs without initiative on their existing schedules', async () => {
@@ -220,7 +284,7 @@ describe('core/tasks', () => {
         expect(await setMode('full')).toContain('now "full"');
         expect(await run({}, 'ritual_list')).toMatch(/Next review: .*4 Dec 2026.*09:00/);
         await vi.advanceTimersByTimeAsync(60_000);
-        expect(db.getTaskRuns(taskId)).toHaveLength(1);
+        expect(db.getTaskRuns(taskId).map((run) => run.result)).toEqual(['skipped:unchanged']);
     });
 
     it('keeps the previous scheduler timezone for inherited hours until a space timezone or ordinary rhythm is set', async () => {
