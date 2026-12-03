@@ -38,6 +38,7 @@ describe('when the provider extracted fields', () => {
                     goal_achieved: 'true',
                     follow_up_needed: 'true',
                     outcome_summary: 'Done.',
+                    confirmed_time: '20:30',
                 },
             },
             'booking'
@@ -45,6 +46,72 @@ describe('when the provider extracted fields', () => {
 
         expect(asStrings.goal_achieved).toBe(true);
         expect(asStrings.follow_up_needed).toBe(true);
+    });
+
+    it.each([undefined, null, '', '   ', false, true, 2030, [], {}, 'N/A', 'none', 'not confirmed.', '—', 'TBD'])(
+        'leaves a booking open when it has no confirmed slot (%j)',
+        (confirmedTime) => {
+            const result = extractCallResult(
+                '',
+                {
+                    custom_analysis_data: {
+                        call_status: 'booked',
+                        goal_achieved: true,
+                        confirmed_time: confirmedTime,
+                    },
+                },
+                'booking',
+                'user_hangup'
+            );
+
+            expect(result).toMatchObject({
+                status: 'partial',
+                goal_achieved: false,
+                agreements: {},
+                follow_up_needed: true,
+            });
+            expect(result.agreements).not.toHaveProperty('confirmed_time');
+        }
+    );
+
+    it('accepts a concrete appointment date alongside a missing time', () => {
+        const result = extractCallResult(
+            '',
+            {
+                custom_analysis_data: {
+                    call_status: 'scheduled',
+                    goal_achieved: true,
+                    confirmed_date: ' 2026-04-05 ',
+                    confirmed_time: 'not provided',
+                },
+            },
+            'appointment',
+            'user_hangup'
+        );
+
+        expect(result).toMatchObject({
+            goal_achieved: true,
+            agreements: { confirmed_date: '2026-04-05' },
+        });
+        expect(result.agreements).not.toHaveProperty('confirmed_time');
+    });
+
+    it('leaves a booking open when only a successful summary came back', () => {
+        const result = extractCallResult('t', { call_summary: 'Booked', call_successful: true }, 'booking');
+        expect(result).toMatchObject({ status: 'partial', goal_achieved: false, agreements: {} });
+    });
+
+    it('uses the terminal network failure even when analysis claims a booking', () => {
+        const result = extractCallResult(
+            't',
+            {
+                custom_analysis_data: { call_status: 'booked', goal_achieved: true, confirmed_time: '20:30' },
+            },
+            'booking',
+            'user_hangup',
+            'failed'
+        );
+        expect(result).toMatchObject({ status: 'failed', goal_achieved: false, agreements: {} });
     });
 
     it('translates each task’s own vocabulary into one status', () => {

@@ -227,6 +227,42 @@ describe('a call that goes through', () => {
         );
     });
 
+    it('does not present a provider placeholder as a booking agreement', async () => {
+        const fake = fakeProvider({
+            status: 'user_hangup',
+            terminalStatus: 'ended',
+            duration_ms: 1000,
+            transcript: '',
+            summary: 'Maybe a table is available.',
+            analysis: {
+                custom_analysis_data: {
+                    call_status: 'booked',
+                    goal_achieved: true,
+                    confirmed_time: 'N/A',
+                },
+            },
+        });
+        const { skill } = await loadSkill(fake);
+        const reportActionReceipt = vi.fn();
+        const result = await skill.handlers.delegate_phone_call(CALL, {
+            userId: '777',
+            spaceId: 'telegram:-100',
+            reportActionReceipt,
+        });
+
+        expect(result).toContain('did not confirm whether the goal was achieved');
+        expect(result).not.toContain('Agreement:');
+        expect(reportActionReceipt).toHaveBeenCalledWith(
+            expect.objectContaining({
+                completed: false,
+                evidence: {
+                    status: 'ended',
+                    result: expect.objectContaining({ status: 'partial', goal_achieved: false, agreements: {} }),
+                },
+            })
+        );
+    });
+
     it('hands the provider the task with its guardrails attached', async () => {
         const fake = fakeProvider();
         const { skill } = await loadSkill(fake);
@@ -248,8 +284,15 @@ describe('a call that goes through', () => {
         const fake = fakeProvider();
         const { skill } = await loadSkill(fake);
 
-        const result = await run(skill, CALL);
+        const reportActionReceipt = vi.fn();
+        const result = await skill.handlers.delegate_phone_call(CALL, {
+            userId: '777',
+            spaceId: 'telegram:-100',
+            reportActionReceipt,
+        });
         const parsed = JSON.parse(result.slice(result.indexOf('{')));
+        expect(result).toContain('Agreement: confirmed time: 2026-04-05 20:30');
+        expect(reportActionReceipt).toHaveBeenCalledWith(expect.objectContaining({ completed: true }));
 
         expect(parsed.status).toBe('completed');
         expect(parsed.goal_achieved).toBe(true);

@@ -300,13 +300,7 @@ const skill: SkillManifest = {
                 const providerGoal =
                     outcome.analysis?.custom_analysis_data?.goal_achieved ?? outcome.analysis?.call_successful;
                 const agrees = result && Object.entries(result.agreements);
-                const appointment = taskType === 'booking' || taskType === 'appointment';
-                const confirmedAppointment = result?.agreements.confirmed_time || result?.agreements.confirmed_date;
-                const goalAchieved =
-                    answered &&
-                    result?.status === 'completed' &&
-                    (providerGoal === true || providerGoal === 'true') &&
-                    (!appointment || Boolean(confirmedAppointment));
+                const goalAchieved = answered && result?.goal_achieved === true;
                 const message = terminalFailure
                     ? 'The provider accepted the call request and reported that the call failed.'
                     : !answered

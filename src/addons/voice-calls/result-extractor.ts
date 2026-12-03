@@ -29,13 +29,15 @@ export function extractCallResult(
     transcript: string,
     analysis: CallAnalysis | undefined,
     taskType: CallTaskType,
-    disconnectionReason?: string
+    disconnectionReason?: string,
+    terminalStatus?: 'ended' | 'failed'
 ): CallResultContract {
     const custom = analysis?.custom_analysis_data;
 
+    if (terminalStatus === 'failed') return notConnected(taskType, 'failed');
     const disconnection = statusFromDisconnection(disconnectionReason);
     if (analysis?.in_voicemail) return notConnected(taskType, 'voicemail');
-    if (disconnection === 'no_answer' || disconnectionReason?.includes('error')) {
+    if (disconnection === 'no_answer' || disconnectionReason === 'failed' || disconnectionReason?.includes('error')) {
         return notConnected(taskType, disconnectionReason);
     }
     if (custom && Object.keys(custom).length > 0) {
@@ -70,29 +72,45 @@ function fromExtractedFields(
     analysis: CallAnalysis,
     taskType: CallTaskType
 ): CallResultContract {
-    const goalAchieved = isTrue(custom.goal_achieved);
+    const reportedGoal = isTrue(custom.goal_achieved ?? analysis.call_successful);
+    const status = normalizeStatus(String(custom.call_status || 'partial'));
     const facts: Record<string, unknown> = {};
 
     for (const [key, value] of Object.entries(custom)) {
         if (UNIVERSAL_FIELDS.has(key)) continue;
         if (value == null || value === '') continue;
+        if (key === 'confirmed_time' || key === 'confirmed_date') {
+            const slot = normalizeConfirmedSlot(value);
+            if (slot) facts[key] = slot;
+            continue;
+        }
         facts[key] = value;
     }
 
+    const agreements = Object.fromEntries(
+        AGREEMENT_FIELDS[taskType]
+            .filter((key) => facts[key] != null && facts[key] !== '')
+            .map((key) => [key, facts[key]])
+    );
+    const missingSlot = requiresConfirmedSlot(taskType) && !agreements.confirmed_time && !agreements.confirmed_date;
+    const goalAchieved = reportedGoal && status === 'completed' && !missingSlot;
+
     return {
-        status: normalizeStatus(String(custom.call_status || 'partial')),
+        status: status === 'completed' && reportedGoal && missingSlot ? 'partial' : status,
         task_type: taskType,
         goal_achieved: goalAchieved,
         summary: String(custom.outcome_summary || analysis.call_summary || ''),
         facts_collected: facts,
-        agreements: Object.fromEntries(
-            AGREEMENT_FIELDS[taskType]
-                .filter((key) => facts[key] != null && facts[key] !== '')
-                .map((key) => [key, facts[key]])
-        ),
-        blockers: goalAchieved ? [] : ['Goal was not fully achieved — see the summary.'],
+        agreements,
+        blockers: goalAchieved
+            ? []
+            : [
+                  missingSlot && reportedGoal
+                      ? 'No confirmed date or time was reported.'
+                      : 'Goal was not fully achieved — see the summary.',
+              ],
         next_step: normalizeNextStep(custom.next_step),
-        follow_up_needed: isTrue(custom.follow_up_needed),
+        follow_up_needed: (missingSlot && reportedGoal) || isTrue(custom.follow_up_needed),
         confidence: goalAchieved ? 0.9 : 0.6,
     };
 }
@@ -103,7 +121,7 @@ function fromSummaryOnly(
     taskType: CallTaskType,
     reason?: string
 ): CallResultContract {
-    const successful = analysis?.call_successful ?? false;
+    const successful = Boolean(analysis?.call_successful) && !requiresConfirmedSlot(taskType);
     let status: CallResultContract['status'] = successful ? 'completed' : 'partial';
 
     if (analysis?.in_voicemail) status = 'no_answer';
@@ -122,6 +140,23 @@ function fromSummaryOnly(
         follow_up_needed: !successful,
         confidence: successful ? 0.7 : 0.3,
     };
+}
+
+function requiresConfirmedSlot(taskType: CallTaskType): boolean {
+    return taskType === 'booking' || taskType === 'appointment';
+}
+
+function normalizeConfirmedSlot(value: unknown): string | undefined {
+    if (typeof value !== 'string') return;
+    const slot = value.trim();
+    if (
+        !slot ||
+        /^(?:[-–—]+|n\/?a|none|null|unknown|undefined|false|tbd|pending|unconfirmed|no confirmation|not (?:available|provided|confirmed|set|applicable|booked|scheduled)|не подтверждено)[.!]?$/iu.test(
+            slot
+        )
+    )
+        return;
+    return slot;
 }
 
 /** Providers report booleans as real booleans or as the strings the model emitted. */
