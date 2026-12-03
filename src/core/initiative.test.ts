@@ -101,6 +101,40 @@ async function loadRuntime() {
     };
 }
 
+it('picks the heartbeat language from recent human speech in this chat and follows a language switch', async () => {
+    const app = await loadRuntime();
+    const { heartbeatAim } = await import('./heartbeat-review');
+    const task = app.db.getTask(app.tasks.buildSeededTaskId('telegram:work', 'daily_initiative'))!;
+    app.db.updateSpacePolicy(task.space_id, { default_language: 'en' });
+    app.message('sibling', '¿Cómo va la entrega del proyecto?', 'family');
+    app.message('command', '/help@pipi');
+    expect(heartbeatAim(task)).toContain('conversation language: en.');
+
+    app.message('owner', 'По запуску получили окончательную смету подрядчика. Что с бюджетом?');
+    for (const [sender, isBot] of [
+        ['assistant', 1],
+        ['system_cron', 0],
+    ] as const) {
+        app.db.storeMessage({
+            id: sender,
+            space_id: task.space_id,
+            channel_ref: 'work',
+            sender_id: sender,
+            is_bot: isBot,
+            timestamp: new Date().toISOString(),
+            content: 'The latest automated update is now available.',
+        });
+    }
+    app.message('short', '👍 OK');
+    expect(heartbeatAim(task)).toContain('conversation language: ru.');
+
+    app.message(
+        'switch',
+        '[Replying to Alex: "По запуску получили окончательную смету подрядчика. Что с бюджетом?"]\nVenerdì dobbiamo approvare il preventivo del fornitore.'
+    );
+    expect(heartbeatAim(task)).toContain('conversation language: it.');
+});
+
 it('keeps quiet slots cheap and delivers one scoped change with a factual follow-up receipt', async () => {
     const app = await loadRuntime();
     for (let hour = 9; hour <= 20; hour++) {
@@ -410,13 +444,16 @@ it('formats a decision-only ASK once, with the selected signal as evidence', asy
     vi.stubEnv('LLM_HEARTBEAT_PROTOCOL', 'decisions');
     const app = await loadRuntime();
     app.message('pending', 'Choose Friday or Monday for the workshop.');
-    app.message('unrelated', 'An independent issue to examine later.');
+    app.message('unrelated', 'По другому вопросу нужны документы для следующей встречи.');
     model.mockResolvedValueOnce({
         type: 'ASK',
         signalRef: 'message:pending',
         reason: 'Only the owner can pick a day.',
     });
-    writer.mockResolvedValueOnce({ text: 'Which day works for the workshop, Friday or Monday?', model: 'writer-test' });
+    writer.mockResolvedValueOnce({
+        text: 'Когда провести семинар, в пятницу или в понедельник?',
+        model: 'writer-test',
+    });
 
     await app.wake('2026-12-03T09:00:00Z');
     expect(model).toHaveBeenCalledTimes(1);
@@ -428,7 +465,8 @@ it('formats a decision-only ASK once, with the selected signal as evidence', asy
         ref: 'message:pending',
         description: 'Choose Friday or Monday for the workshop.',
     });
-    expect(writer.mock.calls[0][0].prompt).not.toContain('An independent issue');
+    expect(JSON.parse(writer.mock.calls[0][0].prompt).aim).toContain('conversation language: ru.');
+    expect(writer.mock.calls[0][0].prompt).not.toContain('По другому вопросу');
     expect(app.outbox()).toHaveLength(1);
     expect(app.receipt()).toMatchObject({ outcome: 'queued', step: 'ASK', reasonRef: 'message:pending' });
 

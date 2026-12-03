@@ -225,7 +225,7 @@ export async function chooseHeartbeatStep(input: DecisionInput): Promise<Heartbe
                     'WAIT registers exactly one future UTC wakeAt or the wakeEvent scoped-signal-changed.',
                     'FINISH ends this review when nothing useful remains. Leave the status of the underlying task alone.',
                     'Omit fields that do not apply. Omit notepad unless it names an actionable follow-up supported by signalRef.',
-                    'Use the language of the aim and evidence for any text the owner will see.',
+                    'Write ACT and ASK text in the conversation language specified in the aim. Translate the cited facts as needed.',
                 ].join('\n'),
             },
             {
