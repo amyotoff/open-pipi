@@ -252,8 +252,11 @@ export async function handleButlerMessage(
                     channelRef: input.channelRef,
                     taskId: input.taskId,
                     turnId: input.correlationId,
-                    ...(input.scheduledInitiative ? { scheduledInitiative: true } : {}),
+                    ...(input.scheduledInitiative ? { scheduledInitiative: input.scheduledInitiative } : {}),
                 });
+                if (response.suppressed || input.scheduledInitiative?.interrupted()) {
+                    return { status: 'suppressed', reason: 'foreground-turn' };
+                }
                 if (input.scheduledInitiative && response.failure) {
                     return { status: 'failed', reason: response.failure };
                 }

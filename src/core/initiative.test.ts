@@ -162,6 +162,63 @@ it('skips busy slots and keeps failed or explicitly suppressed reviews out of th
     ]);
 });
 
+it('stops the real model loop after an active tool when a foreground turn begins', async () => {
+    const { beginForegroundTurn } = await import('./space-turns');
+    let finishForeground: (() => void) | undefined;
+    const toolCalls = [
+        { id: 'todo', name: 'todos_add', args: { task: 'Confirm the estimate' } },
+        { id: 'search', name: 'web', args: { operation: 'search', query: 'second tool must not run' } },
+    ];
+    const generateLLM = vi.fn(async () => ({
+        text: '',
+        toolCalls,
+        message: { role: 'assistant', content: '', toolCalls },
+        usage: { inputTokens: 10, outputTokens: 5 },
+        sources: [],
+    }));
+    const sendContextTyping = vi.fn(async () => undefined);
+    const started: string[] = [];
+    vi.doMock('./llm-gateway', () => ({ generateLLM }));
+    vi.doMock('../channels/runtime', async (importOriginal) => ({
+        ...(await importOriginal<typeof import('../channels/runtime')>()),
+        sendContextTyping,
+    }));
+    vi.doMock('./tool-executor', async (importOriginal) => {
+        const executor = await importOriginal<typeof import('./tool-executor')>();
+        return {
+            ...executor,
+            async executeToolCall(args: Parameters<typeof executor.executeToolCall>[0]) {
+                started.push(args.toolName);
+                if (args.toolName === 'web') throw new Error('Second tool should not be called.');
+                const result = await executor.executeToolCall(args);
+                finishForeground = beginForegroundTurn('telegram:work');
+                return result;
+            },
+        };
+    });
+    try {
+        const app = await loadRuntime();
+        const llm = await vi.importActual<typeof import('./llm')>('./llm');
+        model.mockImplementation(llm.processWithLLM);
+        app.message('pending', 'We still need the estimate.');
+        await app.wake('2026-12-03T09:00:00Z');
+
+        expect(started).toEqual(['todos_add']);
+        expect(app.db.getDb().prepare('SELECT task FROM todos').all()).toEqual([{ task: 'Confirm the estimate' }]);
+        expect(generateLLM).toHaveBeenCalledTimes(1);
+        expect(sendContextTyping).not.toHaveBeenCalled();
+        expect(app.outbox()).toHaveLength(0);
+        expect(app.history().map(({ status, result }) => [status, result])).toEqual([
+            ['success', 'suppressed:foreground-turn'],
+        ]);
+    } finally {
+        finishForeground?.();
+        vi.doUnmock('./llm-gateway');
+        vi.doUnmock('../channels/runtime');
+        vi.doUnmock('./tool-executor');
+    }
+});
+
 it('retries an unreviewed signal after a provider failure with no further inbound messages', async () => {
     const app = await loadRuntime();
     app.message('pending', 'An issue worth reviewing.');

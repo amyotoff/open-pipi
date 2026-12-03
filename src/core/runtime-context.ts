@@ -8,7 +8,7 @@ export interface RuntimeExecutionContext {
     channel?: string;
     channelRef?: string;
     taskId?: string;
-    scheduledInitiative?: boolean;
+    scheduledInitiative?: { interrupted(): boolean };
     turnId?: string;
     toolExecutionId?: number;
     /** Reports a verified result from a trusted tool handler during this call. */

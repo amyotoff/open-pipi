@@ -34,6 +34,7 @@ import {
 
 // Tools that take a long time and warrant a "working on it" heads-up
 const LONG_RUNNING_TOOLS = new Set(['browse_web', 'webrun_execute', 'web', 'family_delegate']);
+const FOREGROUND_TURN_INTERRUPTED = new Error('Foreground turn interrupted scheduled initiative');
 
 const ADVISOR_TOOL_NAME = 'consult_advisor';
 const MAX_ADVISOR_CONTEXT_TURNS = 8;
@@ -349,7 +350,7 @@ function claimDailyCostNotice(tier: 'near_limit' | 'over_limit'): boolean {
 export async function processWithLLM(
     messages: LLMMessage[],
     context: RuntimeExecutionContext
-): Promise<{ text: string; failure?: string }> {
+): Promise<{ text: string; failure?: string; suppressed?: 'foreground-turn' }> {
     const latestUserMessage = messages.filter((message) => message.role === 'user').pop()?.content || '';
     return await withSpan(
         'llm.process',
@@ -369,8 +370,12 @@ export async function processWithLLM(
             let finalProvider: string = LLM_PROVIDER;
             let finalModel = LLM_EXECUTOR_MODEL;
             let finalStatus = 'ok';
+            const checkForegroundTurn = () => {
+                if (context.scheduledInitiative?.interrupted()) throw FOREGROUND_TURN_INTERRUPTED;
+            };
 
             try {
+                checkForegroundTurn();
                 logInfo('LLM', 'request_started', {
                     message_count: messages.length,
                     ...summarizeText(latestUserMessage),
@@ -458,7 +463,8 @@ export async function processWithLLM(
                 };
 
                 const generate = async (request: LLMRequest, mode: 'executor' | 'advisor') => {
-                    return await withSpan(
+                    checkForegroundTurn();
+                    const result = await withSpan(
                         'llm.gateway.generate',
                         {
                             kind: SpanKind.CLIENT,
@@ -481,6 +487,8 @@ export async function processWithLLM(
                             return candidate;
                         }
                     );
+                    checkForegroundTurn();
+                    return result;
                 };
                 const callModel = async (
                     model: string,
@@ -556,6 +564,7 @@ export async function processWithLLM(
                         });
                         break;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         lastError = err;
                         const isRateLimit = err.status === 429 || err.message?.includes('429');
 
@@ -580,6 +589,7 @@ export async function processWithLLM(
                 }
 
                 if (!response) {
+                    checkForegroundTurn();
                     logError('LLM', 'all_llm_attempts_exhausted', summarizeError(lastError));
                     reportLLMResult(false);
 
@@ -621,9 +631,11 @@ export async function processWithLLM(
                                 }
                             );
                             clearTimeout(timeout);
+                            checkForegroundTurn();
 
                             if (ollamaRes.ok) {
                                 const ollamaData = await ollamaRes.json();
+                                checkForegroundTurn();
                                 const ollamaText = ollamaData.response?.trim();
                                 if (ollamaText) {
                                     addSpanAttributes({ 'app.llm.provider': 'ollama', 'app.llm.model': OLLAMA_MODEL });
@@ -639,6 +651,7 @@ export async function processWithLLM(
                             }
                             logWarn('LLM', 'ollama_fallback_empty', { status: ollamaRes.status });
                         } catch (ollamaErr: any) {
+                            checkForegroundTurn();
                             logError('LLM', 'ollama_fallback_failed', summarizeError(ollamaErr));
                         }
                     }
@@ -760,6 +773,7 @@ export async function processWithLLM(
                         });
                         return advisorText;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         advisorStatus = 'error';
                         addSpanEvent('llm.advisor_consult_failed', {
                             advisor_call: advisorCalls,
@@ -850,6 +864,7 @@ export async function processWithLLM(
                         });
                         return null;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         logError('LLM', 'finalization_failed', {
                             reason,
                             ...summarizeError(err),
@@ -874,7 +889,7 @@ export async function processWithLLM(
                     const toolResults: LLMMessage[] = [];
 
                     const hasLongTool = response.toolCalls.some((c: any) => LONG_RUNNING_TOOLS.has(c.name));
-                    if (hasLongTool) {
+                    if (hasLongTool && !context.scheduledInitiative) {
                         try {
                             await sendContextProgressSignal(context);
                         } catch {
@@ -883,6 +898,7 @@ export async function processWithLLM(
                     }
 
                     for (const call of response.toolCalls) {
+                        checkForegroundTurn();
                         let result: string;
                         let receipt: ActionReceipt | undefined;
                         const receiptPolicy = getActionReceiptPolicyForTool(call.name);
@@ -916,6 +932,7 @@ export async function processWithLLM(
                                 metaHandler: metaToolHandler,
                             });
                         } catch (err: any) {
+                            checkForegroundTurn();
                             result = `Error executing "${call.name}": ${err.message}`;
                             logError('LLM', 'tool_execution_failed', {
                                 tool: call.name,
@@ -923,6 +940,7 @@ export async function processWithLLM(
                             });
                         }
 
+                        checkForegroundTurn();
                         if (receipt) {
                             verifiedReports.push(formatActionReceipt(receipt));
                             if (receipt.retryBlocked && targetKey) uncertainTargets.add(targetKey);
@@ -970,6 +988,7 @@ export async function processWithLLM(
                             }
                         }
                     } catch (err: any) {
+                        checkForegroundTurn();
                         finalStatus = 'follow_up_failed';
                         logError('LLM', 'follow_up_call_failed', summarizeError(err));
                         response = await finalizeWithoutTools('follow_up_failed');
@@ -1053,6 +1072,10 @@ export async function processWithLLM(
                     ...(context.scheduledInitiative && !textResponse ? { failure: finalStatus } : {}),
                 };
             } catch (error: any) {
+                if (error === FOREGROUND_TURN_INTERRUPTED) {
+                    finalStatus = 'suppressed';
+                    return { text: '', suppressed: 'foreground-turn' as const };
+                }
                 finalStatus = 'runtime_error';
                 recordActiveSpanException(error);
                 logError('LLM', 'runtime_error', summarizeError(error));
