@@ -124,6 +124,7 @@ describe('Telegram assistant dialogue replay', () => {
         vi.setSystemTime(new Date(at));
         await runAssistantTask('task:telegram:101:daily_initiative');
         expect(queued('telegram:101')).toEqual(beforeDue);
+        expect(db.getTaskRuns('task:telegram:101:daily_initiative')[0].result).toBe('no_send');
         const { checkReminders } = await import('../agents/reminders');
         await checkReminders();
         await checkReminders();

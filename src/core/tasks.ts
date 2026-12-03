@@ -749,7 +749,7 @@ async function runPromptTask(task: Task): Promise<string> {
         is_bot: 0,
     });
 
-    await handleButlerMessage({
+    const outcome = await handleButlerMessage({
         channel: space.channel,
         channelRef: space.external_ref,
         senderId: SYSTEM_TASK_SENDER_ID,
@@ -757,7 +757,8 @@ async function runPromptTask(task: Task): Promise<string> {
         spaceId: task.space_id,
         taskId: task.id,
     });
-    return 'sent:assistant_prompt';
+    if (outcome.status === 'failed') throw new Error(outcome.reason);
+    return outcome.status === 'suppressed' ? `suppressed:${outcome.reason}` : outcome.status;
 }
 
 export async function runAssistantTask(

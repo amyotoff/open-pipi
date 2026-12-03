@@ -872,7 +872,9 @@ describe('CRUD skills', () => {
 
             const { default: projectSkill } = await loadSkill<any>('./projects.skill');
             const { default: taskSkill } = await loadSkill<any>('./tasks.skill', () => {
-                vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+                vi.doMock('../agents/butler', () => ({
+                    handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })),
+                }));
                 vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
                 vi.doMock('../channels/runtime', () =>
                     makeChannelRuntimeMock({
@@ -1123,7 +1125,7 @@ describe('CRUD skills', () => {
         );
 
         const { default: skill } = await loadSkill<any>('./tasks.skill', () => {
-            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })) }));
             vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
             vi.doMock('../channels/runtime', () =>
                 makeChannelRuntimeMock({
@@ -1215,7 +1217,7 @@ describe('CRUD skills', () => {
         );
 
         const { default: skill } = await loadSkill<any>('./rituals.skill', () => {
-            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })) }));
             vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
             vi.doMock('../channels/runtime', () =>
                 makeChannelRuntimeMock({

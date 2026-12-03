@@ -257,7 +257,7 @@ export async function handleButlerMessage(
                 if (response.suppressed || input.scheduledInitiative?.interrupted()) {
                     return { status: 'suppressed', reason: 'foreground-turn' };
                 }
-                if (input.scheduledInitiative && response.failure) {
+                if (input.taskId && response.failure) {
                     return { status: 'failed', reason: response.failure };
                 }
                 responseText = response.text;
@@ -317,11 +317,13 @@ export async function handleButlerMessage(
                     })
                 );
 
-                if (input.scheduledInitiative) {
+                if (input.taskId) {
                     if (!sendResult.success) return { status: 'failed', reason: sendResult.error || 'queue-rejected' };
                     if (!sendResult.messageId?.startsWith('outbox:')) {
                         return { status: 'suppressed', reason: 'no-outbound-entry' };
                     }
+                }
+                if (input.scheduledInitiative) {
                     // The durable outbox and the heartbeat receipt are the source
                     // for scheduled messages, including the user-facing explanation.
                     return { status: 'queued' };
