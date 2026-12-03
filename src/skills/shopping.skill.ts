@@ -4,6 +4,30 @@ import { getDb } from '../db';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
 
 type ExecutionContext = Partial<RuntimeExecutionContext>;
+type ShoppingSelector = { item_id?: number; item?: string };
+
+function selectShoppingItem(args: ShoppingSelector, spaceId: string): { id: number } | { message: string } {
+    const item = typeof args.item === 'string' ? args.item.trim() : '';
+    if (typeof args.item_id === 'number' && Number.isSafeInteger(args.item_id) && !item) return { id: args.item_id };
+    if (args.item_id !== undefined || !item) {
+        return { message: '[TOOL_ERROR] Could not select an item. Provide exactly one shopping item name or ID.' };
+    }
+
+    const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
+    const rows = getDb()
+        .prepare('SELECT id, item, quantity FROM shopping_list WHERE space_id = ? AND purchased = 0 ORDER BY id')
+        .all(spaceId) as Array<{ id: number; item: string; quantity: string }>;
+    const name = normalize(item);
+    const matches = rows.filter((row) => normalize(row.item) === name);
+    if (matches.length === 1) return { id: matches[0].id };
+    if (!matches.length)
+        return { message: '[TOOL_ERROR] No pending shopping item with that name was found in this chat.' };
+    return {
+        message:
+            '[TOOL_ERROR] Could not choose: Multiple shopping items match. Ask which item to use before changing the list:\n' +
+            matches.map((row) => `#${row.id}: ${row.item} (${row.quantity})`).join('\n'),
+    };
+}
 
 function requireShoppingSpace(
     context?: ExecutionContext
@@ -68,25 +92,30 @@ const skill: SkillManifest = {
         },
         {
             name: 'shopping_complete',
-            description: 'Mark a shopping item as bought.',
+            description: 'Mark one shopping item as bought by exact name or by its ID from the list.',
             parameters: {
                 type: Type.OBJECT,
                 properties: {
                     item_id: { type: Type.INTEGER, description: 'Shopping item ID from the list.' },
+                    item: { type: Type.STRING, description: 'Exact item name, if no ID is supplied.' },
                 },
-                required: ['item_id'],
             },
         },
         {
             name: 'shopping_remove',
-            description: 'Remove a shopping item from the list entirely.',
+            description: 'Remove one shopping item by exact name or by its ID from the list.',
             parameters: {
                 type: Type.OBJECT,
                 properties: {
                     item_id: { type: Type.INTEGER, description: 'Shopping item ID from the list.' },
+                    item: { type: Type.STRING, description: 'Exact item name, if no ID is supplied.' },
                 },
-                required: ['item_id'],
             },
+        },
+        {
+            name: 'shopping_complete_all',
+            description: 'Mark all pending shopping items as bought in this space. Use only when explicitly asked.',
+            parameters: { type: Type.OBJECT, properties: {} },
         },
     ],
     handlers: {
@@ -140,11 +169,13 @@ const skill: SkillManifest = {
             );
         },
 
-        async shopping_complete(args: { item_id: number }, context?: ExecutionContext) {
+        async shopping_complete(args: ShoppingSelector, context?: ExecutionContext) {
             const access = requireShoppingSpace(context);
             if (!access.ok) return access.message;
 
             const db = getDb();
+            const selected = selectShoppingItem(args, access.spaceId);
+            if ('message' in selected) return selected.message;
             const result = db
                 .prepare(
                     `
@@ -153,25 +184,41 @@ const skill: SkillManifest = {
                     WHERE id = ? AND space_id = ? AND purchased = 0
                 `
                 )
-                .run(new Date().toISOString(), args.item_id, access.spaceId);
+                .run(new Date().toISOString(), selected.id, access.spaceId);
 
             return result.changes > 0
-                ? `[TOOL_RESULT] Marked shopping item #${args.item_id} as bought.`
-                : `[TOOL_RESULT] Shopping item ID ${args.item_id} was not found in this chat.`;
+                ? `[TOOL_RESULT] Marked shopping item #${selected.id} as bought.`
+                : `[TOOL_RESULT] Shopping item ID ${selected.id} was not found in this chat.`;
         },
 
-        async shopping_remove(args: { item_id: number }, context?: ExecutionContext) {
+        async shopping_remove(args: ShoppingSelector, context?: ExecutionContext) {
             const access = requireShoppingSpace(context);
             if (!access.ok) return access.message;
 
             const db = getDb();
+            const selected = selectShoppingItem(args, access.spaceId);
+            if ('message' in selected) return selected.message;
             const result = db
                 .prepare('DELETE FROM shopping_list WHERE id = ? AND space_id = ?')
-                .run(args.item_id, access.spaceId);
+                .run(selected.id, access.spaceId);
 
             return result.changes > 0
-                ? `[TOOL_RESULT] Removed shopping item #${args.item_id}.`
-                : `[TOOL_RESULT] Shopping item ID ${args.item_id} was not found in this chat.`;
+                ? `[TOOL_RESULT] Removed shopping item #${selected.id}.`
+                : `[TOOL_RESULT] Shopping item ID ${selected.id} was not found in this chat.`;
+        },
+
+        async shopping_complete_all(_args: Record<string, never>, context?: ExecutionContext) {
+            const access = requireShoppingSpace(context);
+            if (!access.ok) return access.message;
+
+            const result = getDb()
+                .prepare(
+                    'UPDATE shopping_list SET purchased = 1, purchased_at = ? WHERE space_id = ? AND purchased = 0'
+                )
+                .run(new Date().toISOString(), access.spaceId);
+            return result.changes
+                ? `[TOOL_RESULT] Marked ${result.changes} shopping item(s) as bought.`
+                : '[TOOL_RESULT] No pending shopping items in this chat. Nothing changed.';
         },
     },
 };
