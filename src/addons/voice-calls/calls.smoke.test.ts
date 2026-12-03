@@ -154,7 +154,7 @@ describe('the daily ceiling', () => {
         const first = await run(skill, CALL);
         const second = await run(skill, CALL);
 
-        expect(first).toContain('could not be completed');
+        expect(first).toContain('could not confirm whether it accepted the call request');
         // The failed attempt still spent the slot.
         expect(second).toContain('daily limit of 1 call');
     });
@@ -205,6 +205,28 @@ describe('the destination allowlist', () => {
 });
 
 describe('a call that goes through', () => {
+    it('says when the call ended without achieving the goal', async () => {
+        const fake = fakeProvider({
+            status: 'user_hangup',
+            terminalStatus: 'ended',
+            duration_ms: 1000,
+            transcript: '',
+            summary: 'No table available.',
+            analysis: { custom_analysis_data: { goal_achieved: false, call_status: 'blocked' } },
+        });
+        const { skill } = await loadSkill(fake);
+        const reportActionReceipt = vi.fn();
+        const result = await skill.handlers.delegate_phone_call(CALL, {
+            userId: '777',
+            spaceId: 'telegram:-100',
+            reportActionReceipt,
+        });
+        expect(result).toContain('The call ended without achieving the goal.');
+        expect(reportActionReceipt).toHaveBeenCalledWith(
+            expect.objectContaining({ action: 'phone_call', status: 'ended', goalAchieved: false })
+        );
+    });
+
     it('hands the provider the task with its guardrails attached', async () => {
         const fake = fakeProvider();
         const { skill } = await loadSkill(fake);

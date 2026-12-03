@@ -18,6 +18,8 @@ import { getSpaceParticipants } from '../db';
 import { logWarn } from '../utils/logging';
 import { RuntimeExecutionContext, resolveSpaceIdFromExecutionContext } from '../core/runtime-context';
 import { BOT_DISPLAY_NAME } from '../config';
+import { CallStageError } from '../addons/voice-calls/types';
+import { formatActionReceipt, type ActionReceipt } from '../core/action-receipt';
 
 const E164 = /^\+[1-9]\d{7,14}$/;
 
@@ -227,18 +229,27 @@ const skill: SkillManifest = {
                     metadata: { space_id: spaceId ?? null },
                 });
                 const result = outcome.structuredResult;
+                const hasGoalEvidence =
+                    typeof outcome.analysis?.call_successful === 'boolean' ||
+                    typeof outcome.analysis?.custom_analysis_data?.goal_achieved === 'boolean' ||
+                    ['true', 'false'].includes(String(outcome.analysis?.custom_analysis_data?.goal_achieved)) ||
+                    result?.status === 'no_answer' ||
+                    result?.goal_achieved === true;
+                const receipt: ActionReceipt = {
+                    action: 'phone_call',
+                    status: outcome.terminalStatus === 'failed' || result?.status === 'failed' ? 'failed' : 'ended',
+                    goalAchieved: hasGoalEvidence ? result?.goal_achieved : undefined,
+                    summary: outcome.summary || undefined,
+                };
+                context?.reportActionReceipt?.(receipt);
 
-                if (!result) {
-                    return `[TOOL_RESULT] The call finished but produced no structured result. Summary: ${outcome.summary || '(none)'}`;
-                }
-
-                // Returned as JSON so the next turn can branch on it rather than
-                // re-reading prose it would have to interpret.
-                return `[TOOL_RESULT] Call finished.\n${JSON.stringify(result, null, 2)}`;
+                return `[TOOL_RESULT] ${formatActionReceipt(receipt)}${result ? `\n${JSON.stringify(result, null, 2)}` : ''}`;
             } catch (error) {
-                const message = error instanceof Error ? error.message : String(error);
-                logWarn('VOICE', 'call_failed', { task_type: taskType, error: message });
-                return `[TOOL_RESULT] The call could not be completed: ${message}`;
+                const status = error instanceof CallStageError ? error.phase : 'submission_unknown';
+                logWarn('VOICE', 'call_failed', { task_type: taskType, status });
+                const receipt: ActionReceipt = { action: 'phone_call', status };
+                context?.reportActionReceipt?.(receipt);
+                return `[TOOL_RESULT] ${formatActionReceipt(receipt)}`;
             }
         },
     },

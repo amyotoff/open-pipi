@@ -23,6 +23,7 @@ import { RuntimeExecutionContext } from './runtime-context';
 import { LLM_KEY_ENV } from './llm-config';
 import { CORE_TOOLBOX_TOOL_DECLARATIONS, handleCoreToolboxTool, isCorePrimitiveBackingTool } from './coretoolbox';
 import { executeToolCall } from './tool-executor';
+import { formatActionReceipt, type ActionReceipt } from './action-receipt';
 import {
     addSpanAttributes,
     addSpanEvent,
@@ -796,6 +797,8 @@ export async function processWithLLM(
                 let finalizationAttempted = false;
                 const successfulMutationKinds = new Set<string>();
                 const successfulMutatingTools = new Set<string>();
+                const verifiedReports: string[] = [];
+                const uncertainCallTargets = new Set<string>();
                 const executionReceipt: Array<{
                     tool: string;
                     status: 'completed' | 'failed';
@@ -876,12 +879,36 @@ export async function processWithLLM(
 
                     for (const call of response.toolCalls) {
                         let result: string;
+                        let receipt: ActionReceipt | undefined;
+                        const phoneCall = call.name === 'delegate_phone_call';
+                        const callTarget = phoneCall ? String(call.args.phone ?? '').trim() : '';
+                        const reminder =
+                            call.name === 'reminder_set' ||
+                            (call.name === 'automations' && call.args.operation === 'set_reminder');
+
+                        if (phoneCall && uncertainCallTargets.has(callTarget)) {
+                            toolResults.push({
+                                role: 'tool',
+                                toolCallId: call.id,
+                                toolName: call.name,
+                                content: '[TOOL_ERROR] The previous attempt has an unknown outcome. Do not retry it.',
+                            });
+                            continue;
+                        }
 
                         try {
                             result = await executeToolCall({
                                 toolName: call.name,
                                 toolArgs: call.args,
-                                context,
+                                context:
+                                    phoneCall || reminder
+                                        ? {
+                                              ...context,
+                                              reportActionReceipt: (value) => {
+                                                  receipt = value;
+                                              },
+                                          }
+                                        : context,
                                 handlers,
                                 metaHandler: metaToolHandler,
                             });
@@ -893,8 +920,27 @@ export async function processWithLLM(
                             });
                         }
 
+                        if (receipt) {
+                            verifiedReports.push(formatActionReceipt(receipt));
+                            if (
+                                receipt.action === 'phone_call' &&
+                                (receipt.status === 'submission_unknown' || receipt.status === 'result_unknown')
+                            ) {
+                                uncertainCallTargets.add(callTarget);
+                            }
+                        } else if (phoneCall || reminder) {
+                            const detail = result.replace(/^\[TOOL_(?:RESULT|ERROR)\]\s*/u, '').trim();
+                            verifiedReports.push(
+                                phoneCall ? detail : `Reminder creation was not confirmed.${detail ? ` ${detail}` : ''}`
+                            );
+                        }
+
                         const mutationKinds = inferMutationKinds(call.name, call.args);
-                        if (mutationKinds.size > 0 && isSuccessfulMutationResult(result)) {
+                        const toolSucceeded = receipt
+                            ? receipt.action === 'reminder' ||
+                              (receipt.status === 'ended' && receipt.goalAchieved === true)
+                            : !phoneCall && !reminder && isSuccessfulMutationResult(result);
+                        if (mutationKinds.size > 0 && toolSucceeded) {
                             successfulMutatingTools.add(call.name);
                             for (const kind of mutationKinds) {
                                 successfulMutationKinds.add(kind);
@@ -902,7 +948,6 @@ export async function processWithLLM(
                         }
 
                         const normalizedResult = result.replace(/\s+/g, ' ').trim();
-                        const toolSucceeded = isSuccessfulMutationResult(result);
                         executionReceipt.push({
                             tool: call.name,
                             status: toolSucceeded ? 'completed' : 'failed',
@@ -966,7 +1011,7 @@ export async function processWithLLM(
                         successful_mutating_tools: [...successfulMutatingTools],
                     });
                 }
-                const textResponse = guardedResponse.text;
+                const textResponse = verifiedReports.filter(Boolean).join('\n\n') || guardedResponse.text;
 
                 if (!textResponse) {
                     finalStatus = 'finalization_failed';

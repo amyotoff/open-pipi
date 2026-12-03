@@ -228,6 +228,14 @@ const skill: SkillManifest = {
                 locale: preferences.locale,
                 includeTimeZone: true,
             });
+            if (res.changes === 1) {
+                context.reportActionReceipt?.({
+                    action: 'reminder',
+                    status: 'created',
+                    id: String(res.lastInsertRowid),
+                    schedule: `${formattedRemindAt}.${recurrenceNote}`,
+                });
+            }
             return `[TOOL_RESULT] Reminder set (ID: ${res.lastInsertRowid}) for ${formattedRemindAt}.${recurrenceNote}`;
         },
 
