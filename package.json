@@ -60,7 +60,7 @@
     "dependencies": {
         "@opentelemetry/api": "^1.9.1",
         "@opentelemetry/instrumentation-express": "^0.68.0",
-        "@opentelemetry/instrumentation-http": "^0.220.0",
+        "@opentelemetry/instrumentation-http": "^0.222.0",
         "@opentelemetry/exporter-metrics-otlp-proto": "^0.220.0",
         "@opentelemetry/exporter-trace-otlp-proto": "^0.220.0",
         "@opentelemetry/resources": "^2.9.0",
@@ -110,7 +110,7 @@
             "proxy-addr": "^2.0.8",
             "qs": "^6.16.0",
             "undici": "^7.30.1",
-            "ws": "^8.21.0"
+            "ws": "^8.23.0"
         },
         "onlyBuiltDependencies": [
             "@whiskeysockets/baileys",
