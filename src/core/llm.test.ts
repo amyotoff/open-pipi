@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ActionReceipt } from './action-receipt';
 
 async function loadLlm(options?: {
     advisorEnabled?: boolean;
@@ -12,6 +13,7 @@ async function loadLlm(options?: {
     coreTools?: Array<{ name: string }>;
     backingToolNames?: string[];
     toolResults?: Record<string, string>;
+    toolReceipts?: Record<string, ActionReceipt>;
     dailyCost?: number;
 }) {
     vi.resetModules();
@@ -23,6 +25,8 @@ async function loadLlm(options?: {
     const sendContextMessage = vi.fn(async () => ({ success: true }));
     const notifyPrimaryHousehold = vi.fn(async () => undefined);
     const executeToolCall = vi.fn(async ({ toolName, toolArgs, context, handlers, metaHandler }) => {
+        const receipt = options?.toolReceipts?.[toolName];
+        if (receipt) context.reportActionReceipt?.(receipt);
         if (options?.toolResults && toolName in options.toolResults) {
             return options.toolResults[toolName];
         }
@@ -242,7 +246,7 @@ describe('core/llm advisor strategy', () => {
         expect(result.text).toBe('Обновил формулировку:\n\n«Запускаем продажи первого сентября».');
     });
 
-    it('allows an action claim after a matching mutating tool succeeds', async () => {
+    it('reports the verified reminder time instead of the model claim', async () => {
         const toolCall = { id: 'reminder-1', name: 'reminder_set', args: { content: 'Проверить смету' } };
         const generateLLM = vi
             .fn()
@@ -253,7 +257,7 @@ describe('core/llm advisor strategy', () => {
             .mockResolvedValueOnce({
                 usage: { inputTokens: 20, outputTokens: 10 },
                 toolCalls: [],
-                text: 'Установил напоминание на 15:00.',
+                text: 'Установил напоминание на 19:00.',
             });
         const mod = await loadLlm({
             advisorEnabled: false,
@@ -263,6 +267,9 @@ describe('core/llm advisor strategy', () => {
             toolResults: {
                 reminder_set: '[TOOL_RESULT] Reminder set (ID: 42) for 2026-07-30 15:00.',
             },
+            toolReceipts: {
+                reminder_set: { action: 'reminder', status: 'created', id: '42', schedule: '2026-07-30 15:00.' },
+            },
         });
 
         const result = await mod.processWithLLM([{ role: 'user', content: 'Установи напоминание на 15:00' }], {
@@ -271,11 +278,37 @@ describe('core/llm advisor strategy', () => {
             allowedTools: ['reminder_set'],
         });
 
-        expect(result.text).toBe('Установил напоминание на 15:00.');
+        expect(result.text).toBe('Reminder #42 set for 2026-07-30 15:00.');
         expect(mod.executeToolCall).toHaveBeenCalledWith(
             expect.objectContaining({
                 toolName: 'reminder_set',
             })
+        );
+    });
+
+    it('reports an accepted phone call with unknown outcome and suppresses a retry', async () => {
+        const call = { id: 'first', name: 'delegate_phone_call', args: { phone: '+391234567890' } };
+        const usage = { inputTokens: 10, outputTokens: 10 };
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({ usage, toolCalls: [call] })
+            .mockResolvedValueOnce({ usage, toolCalls: [{ ...call, id: 'second' }] })
+            .mockResolvedValueOnce({ usage, toolCalls: [], text: 'The booking was confirmed.' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name: call.name }],
+            toolResults: { [call.name]: '[TOOL_RESULT] Call result unknown.' },
+            toolReceipts: { [call.name]: { action: 'phone_call', status: 'result_unknown' } },
+        });
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Call the restaurant.' }], {
+            userId: '111',
+            allowedTools: [call.name],
+        });
+
+        expect(mod.executeToolCall).toHaveBeenCalledTimes(1);
+        expect(result.text).toBe(
+            'The provider accepted the call request, but the result is unknown. The call was not retried.'
         );
     });
 
@@ -311,7 +344,9 @@ describe('core/llm advisor strategy', () => {
             allowedTools: ['reminder_set'],
         });
 
-        expect(result.text).toBe('Не выполнил: в этом ходе не было успешного инструмента, изменяющего данные.');
+        expect(result.text).toBe(
+            'Reminder creation was not confirmed. reminder_set requires remind_at or a recurring schedule.'
+        );
     });
 
     it('requests high reasoning for initiative work and provider defaults for routine turns', async () => {

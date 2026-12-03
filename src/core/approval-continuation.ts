@@ -2,11 +2,13 @@ import { getRegisteredHandlersForContext } from '../skills/_registry';
 import { ApprovedToolContinuation, revokeApprovalGrant } from '../utils/approvals';
 import { executeToolCall } from './tool-executor';
 import { RuntimeExecutionContext } from './runtime-context';
+import { formatActionReceipt, type ActionReceipt } from './action-receipt';
 
 export interface ApprovedToolContinuationResult {
     actionClass: string;
     toolName: string;
     result: string;
+    receipt?: ActionReceipt;
 }
 
 /** Execute stored calls through the normal registry, policy, approval, and audit path. */
@@ -17,6 +19,7 @@ export async function executeApprovedToolContinuations(
     const results: ApprovedToolContinuationResult[] = [];
 
     for (const continuation of continuations) {
+        let receipt: ActionReceipt | undefined;
         const restrictedContext: RuntimeExecutionContext = {
             userId: context.userId,
             spaceId: context.spaceId,
@@ -25,6 +28,13 @@ export async function executeApprovedToolContinuations(
             channelRef: context.channelRef,
             allowedTools: [continuation.toolName],
             disabledTools: [],
+            ...(continuation.toolName === 'delegate_phone_call'
+                ? {
+                      reportActionReceipt: (value: ActionReceipt) => {
+                          receipt = value;
+                      },
+                  }
+                : {}),
         };
 
         try {
@@ -39,6 +49,7 @@ export async function executeApprovedToolContinuations(
                 actionClass: continuation.actionClass,
                 toolName: continuation.toolName,
                 result,
+                ...(receipt ? { receipt } : {}),
             });
         } catch (error) {
             const message =
@@ -62,7 +73,9 @@ export async function executeApprovedToolContinuations(
 
 export function formatApprovedToolContinuationReply(results: ApprovedToolContinuationResult[]): string {
     return results
-        .map(({ result }) => result.replace(/^\[TOOL_RESULT\]\s*/u, '').trim())
+        .map(({ result, receipt }) =>
+            receipt ? formatActionReceipt(receipt) : result.replace(/^\[TOOL_RESULT\]\s*/u, '').trim()
+        )
         .filter(Boolean)
         .join('\n\n');
 }

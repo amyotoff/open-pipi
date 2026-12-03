@@ -117,6 +117,8 @@ export interface AnalysisSchemaItem {
 
 /** What a finished call looks like before it is reduced to a result contract. */
 export interface CallOutcome {
+    /** Terminal network status, separate from the task outcome. */
+    terminalStatus?: 'ended' | 'failed';
     transcript: string;
     duration_ms: number;
     /** The provider's own word for how the call ended. */
@@ -124,6 +126,12 @@ export interface CallOutcome {
     summary: string;
     structuredResult?: CallResultContract;
     analysis?: CallAnalysis;
+}
+
+export class CallStageError extends Error {
+    constructor(readonly phase: 'not_sent' | 'submission_unknown' | 'result_unknown') {
+        super(phase);
+    }
 }
 
 /** The provider's post-call extraction, if it does any. */

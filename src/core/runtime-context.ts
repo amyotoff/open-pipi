@@ -1,4 +1,5 @@
 import { buildSpaceId, buildTelegramSpaceId, getSpace, getSpaceByChannelRef, Space } from '../db';
+import type { ActionReceipt } from './action-receipt';
 
 export interface RuntimeExecutionContext {
     chatId?: string;
@@ -9,6 +10,8 @@ export interface RuntimeExecutionContext {
     taskId?: string;
     turnId?: string;
     toolExecutionId?: number;
+    /** Reports a verified result from a trusted tool handler during this call. */
+    reportActionReceipt?: (receipt: ActionReceipt) => void;
     /** Exact tool names exposed to a restricted nested model run. */
     allowedTools?: string[];
     /** Tools hidden from a nested model run, for example to prevent recursive delegation. */

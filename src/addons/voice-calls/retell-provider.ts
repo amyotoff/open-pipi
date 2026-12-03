@@ -18,6 +18,7 @@ import { logInfo, logWarn } from '../../utils/logging';
 import { buildAnalysisSchema, buildCallVariables } from './prompt-builder';
 import { registerVoiceProvider } from './registry';
 import type { CallOptions, CallOutcome, VoiceProvider } from './types';
+import { CallStageError } from './types';
 
 const POLL_INTERVAL_MS = 5_000;
 const POLL_TIMEOUT_MS = 300_000;
@@ -80,7 +81,7 @@ export class RetellVoiceProvider implements VoiceProvider {
         try {
             const imported: any = await import(moduleName);
             const Retell = imported.default ?? imported;
-            return new Retell({ apiKey: this.config.apiKey });
+            return new Retell({ apiKey: this.config.apiKey, maxRetries: 0 });
         } catch (error) {
             throw new Error(
                 'Calling needs the retell-sdk package, which is not installed. Run `pnpm add retell-sdk`.',
@@ -90,7 +91,9 @@ export class RetellVoiceProvider implements VoiceProvider {
     }
 
     async placeCall(toNumber: string, options: CallOptions): Promise<CallOutcome> {
-        const client = await this.client();
+        const client = await this.client().catch(() => {
+            throw new CallStageError('not_sent');
+        });
         const variables = buildCallVariables(options.payload, options.identity);
 
         logInfo('VOICE', 'call_started', {
@@ -99,25 +102,32 @@ export class RetellVoiceProvider implements VoiceProvider {
             language: variables.expected_language,
         });
 
-        const call = await client.call.createPhoneCall({
-            from_number: this.config.fromNumber,
-            to_number: toNumber,
-            override_agent_id: this.config.agentId,
-            retell_llm_dynamic_variables: variables,
-            metadata: {
-                task_type: options.payload.task_type,
-                call_mode: options.payload.call_mode,
-                ...options.metadata,
-            },
-            agent_override: {
-                agent: {
-                    language: toRetellLocale(options.payload.expected_language),
-                    post_call_analysis_data: buildAnalysisSchema(options.payload.task_type),
+        const call = await client.call
+            .createPhoneCall({
+                from_number: this.config.fromNumber,
+                to_number: toNumber,
+                override_agent_id: this.config.agentId,
+                retell_llm_dynamic_variables: variables,
+                metadata: {
+                    task_type: options.payload.task_type,
+                    call_mode: options.payload.call_mode,
+                    ...options.metadata,
                 },
-            },
-        });
+                agent_override: {
+                    agent: {
+                        language: toRetellLocale(options.payload.expected_language),
+                        post_call_analysis_data: buildAnalysisSchema(options.payload.task_type),
+                    },
+                },
+            })
+            .catch(() => {
+                throw new CallStageError('submission_unknown');
+            });
+        if (!call?.call_id) throw new CallStageError('submission_unknown');
 
-        const outcome = await this.waitForCall(client, call.call_id);
+        const outcome = await this.waitForCall(client, call.call_id).catch(() => {
+            throw new CallStageError('result_unknown');
+        });
 
         logInfo('VOICE', 'call_finished', {
             provider: this.name,
@@ -155,7 +165,8 @@ export class RetellVoiceProvider implements VoiceProvider {
             return {
                 transcript: call.transcript || '',
                 duration_ms: call.end_timestamp && call.start_timestamp ? call.end_timestamp - call.start_timestamp : 0,
-                status: call.disconnection_reason || 'completed',
+                status: call.disconnection_reason || (call.call_status === 'error' ? 'failed' : 'completed'),
+                terminalStatus: call.call_status === 'error' ? 'failed' : 'ended',
                 summary: analysis?.call_summary || '',
                 analysis,
             };
