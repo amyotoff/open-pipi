@@ -232,6 +232,10 @@ export const CORE_TOOLBOX_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                     description: 'What personal-context action to perform.',
                 },
                 query: { type: Type.STRING, description: 'Search query for recall or history.' },
+                message_id: {
+                    type: Type.STRING,
+                    description: 'For history, read nearby messages in this space using the id from a search result.',
+                },
                 person_id: { type: Type.STRING, description: 'Participant ID for resident profile lookup.' },
                 scope: {
                     type: Type.STRING,
@@ -634,6 +638,15 @@ async function handlePersonalContextTool(
         );
     }
     if (operation === 'history') {
+        if (args?.message_id) {
+            return routeTool(
+                handlers,
+                'chat_search',
+                { message_id: args.message_id },
+                context,
+                'Chat history search is not available in this space.'
+            );
+        }
         if (!args?.query?.trim()) return '[TOOL_RESULT] personal_context history requires query.';
         return routeTool(
             handlers,

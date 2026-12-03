@@ -3175,6 +3175,7 @@ export interface Message {
 }
 
 export interface MessageSearchHit {
+    id: string;
     space_id: string | null;
     channel_ref: string;
     sender_id: string | null;
@@ -3333,6 +3334,43 @@ export function getDirectContactStatuses(channel: string, personIds: string[]): 
         .all(`${channel}:`, channel, ...uniquePersonIds) as DirectContactStatus[];
 }
 
+const MESSAGE_HIT_SELECT = `
+        SELECT
+            m.id,
+            ${MESSAGE_SPACE_SQL} as space_id,
+            m.chat_jid as channel_ref,
+            m.sender_tg_id as sender_id,
+            COALESCE(r.nickname, r.display_name, r.username, m.sender_tg_id) as sender_name,
+            s.title as space_title,
+            m.content,
+            m.timestamp,
+            m.is_bot,
+            m.chat_jid,
+            m.sender_tg_id
+        FROM messages m
+        LEFT JOIN residents r ON r.tg_id = m.sender_tg_id
+        LEFT JOIN spaces s ON s.id = ${MESSAGE_SPACE_SQL}
+`;
+
+// Look up the anchor and both sides in one read transaction. A stored message
+// reference is useful only in the space where the current turn is running.
+export function readMessageContext(spaceId: string, messageId: string): MessageSearchHit[] {
+    const db = getDb();
+    const select = MESSAGE_HIT_SELECT + ` WHERE ${MESSAGE_SPACE_SQL} = ?`;
+    return db.transaction(() => {
+        const anchor = db.prepare(select + ' AND m.id = ?').get(spaceId, messageId) as MessageSearchHit | undefined;
+        if (!anchor) return [];
+        const boundary = [spaceId, anchor.timestamp, anchor.id];
+        const before = db
+            .prepare(select + ' AND (m.timestamp, m.id) < (?, ?) ORDER BY m.timestamp DESC, m.id DESC LIMIT 2')
+            .all(...boundary) as MessageSearchHit[];
+        const after = db
+            .prepare(select + ' AND (m.timestamp, m.id) > (?, ?) ORDER BY m.timestamp, m.id LIMIT 2')
+            .all(...boundary) as MessageSearchHit[];
+        return [...before.reverse(), anchor, ...after];
+    })();
+}
+
 export function searchMessages(query: string, options?: { spaceId?: string; limit?: number }): MessageSearchHit[] {
     const normalized = normalizeSearchTerm(query);
     if (!normalized) return [];
@@ -3348,20 +3386,7 @@ export function searchMessages(query: string, options?: { spaceId?: string; limi
     return getDb()
         .prepare(
             `
-        SELECT
-            ${MESSAGE_SPACE_SQL} as space_id,
-            m.chat_jid as channel_ref,
-            m.sender_tg_id as sender_id,
-            COALESCE(r.nickname, r.display_name, r.username, m.sender_tg_id) as sender_name,
-            s.title as space_title,
-            m.content,
-            m.timestamp,
-            m.is_bot,
-            m.chat_jid,
-            m.sender_tg_id
-        FROM messages m
-        LEFT JOIN residents r ON r.tg_id = m.sender_tg_id
-        LEFT JOIN spaces s ON s.id = ${MESSAGE_SPACE_SQL}
+        ${MESSAGE_HIT_SELECT}
         ${where}
         ORDER BY m.timestamp DESC
         LIMIT ?

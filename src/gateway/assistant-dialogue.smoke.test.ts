@@ -107,6 +107,43 @@ describe('Telegram assistant dialogue replay', () => {
         expect(queued('telegram:202')).toEqual([]);
     });
 
+    it('reads the conversation around a search hit only in the current chat', async () => {
+        for (const id of ['1', '2', '3', '4', '5', '6', '7', 'foreign']) {
+            db.storeMessage({
+                id,
+                chat_jid: id === 'foreign' ? '202' : '101',
+                timestamp: friday + 'T08:00:00Z',
+                content: id === '4' ? 'estimate-limit agreed' : `note-${id}`,
+                is_bot: 0,
+            });
+        }
+        // Messages stored before spaces were introduced only have chat_jid.
+        db.getDb().prepare("UPDATE messages SET space_id = NULL WHERE id = '4'").run();
+        decision('personal_context', { operation: 'history', query: 'estimate-limit' }, 'Нашёл решение.');
+        await say(101, 'Когда мы согласовали лимит?');
+        expect(model.mock.calls.at(-1)![0].messages.at(-1)!.content).toContain('[id=4]');
+
+        decision('personal_context', { operation: 'history', message_id: '4' }, 'Вижу контекст.');
+        await say(101, 'А что было до и после?');
+        const context = String(model.mock.calls.at(-1)![0].messages.at(-1)!.content);
+        expect(Array.from(context.matchAll(/\[id=(.*?)\]/g), (match) => match[1])).toEqual(['2', '3', '4', '5', '6']);
+
+        for (const [chat, id] of [
+            [101, 'foreign'],
+            [202, '4'],
+        ] as const) {
+            decision(
+                'personal_context',
+                { operation: 'history', message_id: id, scope: 'all_spaces' },
+                'В этом чате такого сообщения нет.'
+            );
+            await say(chat, 'Покажи соседние реплики.');
+            expect(model.mock.calls.at(-1)![0].messages.at(-1)!.content).toContain(
+                'No matching message in the current space'
+            );
+        }
+    });
+
     it('keeps opposite standing rules separate and lets an owner inspect and retract one after restart', async () => {
         const short = 'Отвечай одним предложением.';
         const long = 'Давай подробный разбор.';
