@@ -9,7 +9,7 @@
  */
 
 import { SpanKind } from '@opentelemetry/api';
-import { getParticipantIdentity, getSpace, logEvent, storeMessage, type Space } from '../db';
+import { getParticipantIdentity, getSpace, logEvent, storeMessage, updateVoiceTranscript, type Space } from '../db';
 import { isOwner } from '../config';
 import { buildChannelPersonId, sendChannelMessageNow } from '../channels/runtime';
 import { listPendingApprovalDetails, recordApprovalResponse } from '../utils/approvals';
@@ -24,6 +24,7 @@ import { resolveParticipant } from './participant-resolver';
 import { evaluateParticipation, shouldHandlePrimaryGroupMessage } from './participation';
 import { getTransport } from '../transports/registry';
 import { markDialogueAccepted } from '../setup/dialogue-evidence';
+import { transcribeVoice } from '../core/voice-transcription';
 import type { IncomingAttachment, IncomingMessage } from '../transports/types';
 
 const ACCESS_DENIED_REPLY = 'Sorry. I only work with approved users.';
@@ -183,8 +184,12 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             },
         },
         async () => {
-            const text = message.content.text || '';
+            let text = message.content.text || '';
             const image = readImageAttachment(message);
+            const voice =
+                message.transport === 'telegram'
+                    ? message.content.attachments?.find((attachment) => attachment.type === 'voice')
+                    : undefined;
 
             addSpanAttributes({
                 'enduser.id': message.sender.transportUserId,
@@ -261,7 +266,8 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 message.transport === 'telegram' &&
                 !participation.isDirect &&
                 participation.groupMode === 'external' &&
-                !image;
+                !image &&
+                !voice;
 
             if (!senderIsAuthorized && !isExternalTelegramGroup) {
                 addSpanAttributes({ 'app.access': 'denied' });
@@ -287,7 +293,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             const participant = resolveParticipant(message, space.id);
             addSpanAttributes({ 'app.participant_id': participant.participantId });
 
-            let content = image ? `[PHOTO] ${text}` : injectReplyContext(message, text);
+            let content = image ? `[PHOTO] ${text}` : voice ? '[VOICE]' : injectReplyContext(message, text);
 
             const stored = persist({ message, space, participantId: participant.participantId, content });
             if (!stored.inserted) {
@@ -304,6 +310,34 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             const settings = resolveSpaceOperationalSettings(getSpace(space.id)?.policy_json);
             addSpanAttributes({ 'app.channel_mode': settings.channel_mode });
             if (settings.channel_mode !== 'full') return;
+
+            if (voice) {
+                if (!participation.isDirect && !participation.isPrimaryGroup) return;
+                let transcript: string | null = null;
+                try {
+                    if (process.env.PIPI_TELEGRAM_VOICE_MODEL?.trim() && process.env.GEMINI_API_KEY?.trim()) {
+                        const audio = await getTransport(message.transport)?.resolveAttachment?.(voice);
+                        if (audio) transcript = await transcribeVoice(audio, space.id);
+                    }
+                } catch {
+                    logWarn('GATEWAY', 'voice_transcription_failed', { message_id: message.id });
+                }
+                if (!transcript) {
+                    if (participation.isDirect || message.addressedToAssistant) {
+                        await reply(
+                            message,
+                            'I could not transcribe that voice message. Please send it as text. No action was taken.',
+                            options
+                        );
+                    }
+                    return;
+                }
+
+                text = [text, transcript].filter(Boolean).join('\n');
+                message = { ...message, content: { ...message.content, text } };
+                content = injectReplyContext(message, text);
+                updateVoiceTranscript(message.id, content);
+            }
 
             if (image) {
                 if (!participation.isDirect && !participation.isPrimaryGroup) return;

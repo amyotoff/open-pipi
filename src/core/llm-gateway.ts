@@ -48,6 +48,9 @@ export async function generateLLM(request: LLMRequest): Promise<LLMResponse> {
         .map((m) => m.content)
         .join('\n\n');
     const history = request.messages.filter((m) => m.role !== 'system');
+    if (provider !== 'gemini' && history.some((message) => message.audio)) {
+        throw new Error('Audio input is supported only by the Gemini adapter.');
+    }
     const nativeState = (m: LLMMessage): any => {
         if (!m.providerState) return undefined;
         if (m.providerState.provider !== provider || m.providerState.model !== request.model) {
@@ -90,6 +93,7 @@ export async function generateLLM(request: LLMRequest): Promise<LLMResponse> {
                     : [
                           ...(m.content ? [{ text: m.content }] : []),
                           ...(m.images || []).map((image) => ({ inlineData: image })),
+                          ...(m.audio ? [{ inlineData: m.audio }] : []),
                           ...(m.toolCalls || []).map((call) => ({ functionCall: call })),
                       ]);
             const last = contents.at(-1);

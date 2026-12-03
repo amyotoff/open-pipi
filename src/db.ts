@@ -3287,6 +3287,10 @@ export function storeMessage(msg: Message): { inserted: boolean } {
     return { inserted: result.changes > 0 };
 }
 
+export function updateVoiceTranscript(id: string, content: string): void {
+    getDb().prepare("UPDATE messages SET content = ? WHERE id = ? AND content = '[VOICE]'").run(content, id);
+}
+
 export function getRecentMessages(chat_jid: string, limit: number = 30): Message[] {
     return listRecentMessagesByWhere('chat_jid = ?', [chat_jid], limit);
 }
