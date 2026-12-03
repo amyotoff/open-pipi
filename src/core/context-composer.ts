@@ -387,9 +387,8 @@ Rules:
    - Use memory_recall and chat_search to mine existing conversation history.
 2. ASK SMART. If self-research fails, ask at most ONE focused clarifying question per interaction.
    Do not ask generic questions. Ask specific ones that unblock your work.
-3. RECORD EVERYTHING. Every useful fact you discover or are told — immediately save it via
-   memory_remember, resident_learn_habit, or grounding_add_override as appropriate.
-   Do not wait. Do not batch. Record inline.
+3. Record durable facts about people and the space inline with memory_remember, resident_learn_habit, or grounding_add_override.
+   Heartbeat settings already have a single home in ritual_configure. Save only a separately expressed preference about what to report as a space rule.
 4. ${hintsBlock}
 5. Do NOT announce onboarding mode, day numbers, knowledge density, thresholds, or fact quotas. Never say you need "N facts" to settle in.
 6. If someone asks whether you are settling in, answer briefly and naturally. Do not turn it into a questionnaire.`;

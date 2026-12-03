@@ -23,6 +23,7 @@ import { RuntimeExecutionContext } from './runtime-context';
 import { LLM_KEY_ENV } from './llm-config';
 import { CORE_TOOLBOX_TOOL_DECLARATIONS, handleCoreToolboxTool, isCorePrimitiveBackingTool } from './coretoolbox';
 import { executeToolCall } from './tool-executor';
+import { collectHeartbeatSettings, heartbeatMemoryError, type HeartbeatSettingValues } from './heartbeat-memory';
 import { formatActionReceipt, type ActionReceipt } from './action-receipt';
 import {
     addSpanAttributes,
@@ -818,6 +819,7 @@ export async function processWithLLM(
                 const successfulMutatingTools = new Set<string>();
                 const verifiedReports: string[] = [];
                 const uncertainTargets = new Set<string>();
+                const heartbeatSettings: HeartbeatSettingValues = new Map();
                 const executionReceipt: Array<{
                     tool: string;
                     status: 'completed' | 'failed';
@@ -887,6 +889,7 @@ export async function processWithLLM(
                     });
 
                     const toolResults: LLMMessage[] = [];
+                    collectHeartbeatSettings(response.toolCalls, heartbeatSettings);
 
                     const hasLongTool = response.toolCalls.some((c: any) => LONG_RUNNING_TOOLS.has(c.name));
                     if (hasLongTool && !context.scheduledInitiative) {
@@ -919,18 +922,20 @@ export async function processWithLLM(
                         }
 
                         try {
-                            result = await executeToolCall({
-                                toolName: call.name,
-                                toolArgs: call.args,
-                                context: {
-                                    ...context,
-                                    reportActionReceipt: (value) => {
-                                        receipt = value;
+                            result =
+                                heartbeatMemoryError(call, heartbeatSettings) ??
+                                (await executeToolCall({
+                                    toolName: call.name,
+                                    toolArgs: call.args,
+                                    context: {
+                                        ...context,
+                                        reportActionReceipt: (value) => {
+                                            receipt = value;
+                                        },
                                     },
-                                },
-                                handlers,
-                                metaHandler: metaToolHandler,
-                            });
+                                    handlers,
+                                    metaHandler: metaToolHandler,
+                                }));
                         } catch (err: any) {
                             checkForegroundTurn();
                             result = `Error executing "${call.name}": ${err.message}`;

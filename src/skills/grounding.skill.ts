@@ -84,7 +84,8 @@ const skill: SkillManifest = {
         },
         {
             name: 'grounding_add_override',
-            description: 'Add or update a small grounding override when reality in this space has changed.',
+            description:
+                'Add or update a small grounding override when reality in this space has changed. For a heartbeat notification preference, reuse its existing rule subject and save only what the owner wants to hear about. Read and change the schedule and model with the ritual tools.',
             parameters: {
                 type: Type.OBJECT,
                 properties: {

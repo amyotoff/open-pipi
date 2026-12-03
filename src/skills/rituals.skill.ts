@@ -10,6 +10,7 @@ import {
 } from '../db';
 import { resolveSpacePolicy } from '../core/policy';
 import { HEARTBEAT_PRESETS } from '../core/heartbeat-model';
+import { HEARTBEAT_RULE_SUBJECT } from '../core/heartbeat-memory';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
 import { logInfo, logWarn } from '../utils/logging';
 import {
@@ -85,8 +86,7 @@ const skill: SkillManifest = {
         },
         {
             name: 'ritual_configure',
-            description:
-                'Configure a ritual in this space. Use initiative for the heartbeat model, the ordinary review schedule, or a single temporary rhythm. Exact reminders have their own tools.',
+            description: `Configure a ritual in this space. Use initiative as the sole record of the heartbeat model, ordinary schedule and temporary rhythm. Read them with ritual_list. When the owner also specifies what merits a message, save just that behavioral clause in their language via grounding_add_override (kind rule, subject "${HEARTBEAT_RULE_SUBJECT}" or reuse its existing subject). A settings-only request needs no memory write. Exact reminders have their own tools.`,
             parameters: {
                 type: Type.OBJECT,
                 properties: {

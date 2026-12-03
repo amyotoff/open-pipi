@@ -138,6 +138,106 @@ afterEach(() => {
     vi.resetModules();
 });
 
+describe('core/llm initiative and grounding', () => {
+    it('keeps ritual settings out of a mixed grounding rule across tool batches in one turn', async () => {
+        const behavior = 'На плановых проверках отмечай только новые сигналы и спрашивай, если нужно моё решение.';
+        const mixed = `Сегодня, 2026-12-03, проверь в 23:22 на модели gpt-6-sol. ${behavior}`;
+        const grounding = {
+            name: 'grounding_add_override',
+            args: { kind: 'rule', subject: 'Инициатива', content: mixed },
+        };
+        const configure = {
+            id: 'configure',
+            name: 'ritual_configure',
+            args: {
+                ritual_key: 'initiative',
+                override: { until_date: '2026-12-03', times_local: ['23:22'] },
+                heartbeat_model: { provider: 'openai', model: 'gpt-6-sol' },
+            },
+        };
+        const behaviorOnly = { ...grounding, args: { ...grounding.args, content: behavior } };
+        const meeting = {
+            ...grounding,
+            args: { ...grounding.args, subject: 'Встреча', content: 'Встреча с Марией 2026-12-03 в 23:22.' },
+        };
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({
+                toolCalls: [{ ...grounding, id: 'mixed-in-batch' }, configure, { ...meeting, id: 'meeting-today' }],
+            })
+            .mockResolvedValueOnce({
+                toolCalls: [
+                    { ...grounding, id: 'mixed-retry' },
+                    {
+                        ...grounding,
+                        id: 'model-in-rule',
+                        args: {
+                            kind: 'rule',
+                            subject: 'Heartbeat notifications',
+                            content: `Используй gpt-6-sol. ${behavior}`,
+                        },
+                    },
+                ],
+            })
+            .mockResolvedValueOnce({ toolCalls: [{ ...behaviorOnly, id: 'behavior-only' }] })
+            .mockResolvedValueOnce({ text: 'Принято.' })
+            .mockResolvedValueOnce({ toolCalls: [{ ...meeting, id: 'meeting' }] })
+            .mockResolvedValueOnce({ text: 'Записал встречу.' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name: grounding.name }, { name: configure.name }],
+            toolResults: {
+                ritual_configure: '[TOOL_RESULT] Initiative schedule and model updated.',
+                grounding_add_override: '[TOOL_RESULT] Grounding override saved.',
+            },
+        });
+        const context = { userId: '111', spaceId: 'telegram:chat-1' };
+        const earlierTurn = { role: 'user' as const, content: `${mixed} Отдельно запомни: ${meeting.args.content}` };
+
+        await mod.processWithLLM([earlierTurn], context);
+
+        const executed = () =>
+            mod.executeToolCall.mock.calls.map(([call]) => ({ name: call.toolName, args: call.toolArgs }));
+        expect(executed()).toEqual([
+            { name: configure.name, args: configure.args },
+            { name: meeting.name, args: meeting.args },
+            { name: behaviorOnly.name, args: behaviorOnly.args },
+        ]);
+        const toolMessages = generateLLM.mock.calls[3][0].messages.filter(
+            (message: { role: string }) => message.role === 'tool'
+        );
+        expect(toolMessages).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    toolCallId: 'mixed-in-batch',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+                expect.objectContaining({
+                    toolCallId: 'mixed-retry',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+                expect.objectContaining({
+                    toolCallId: 'model-in-rule',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+            ])
+        );
+
+        await mod.processWithLLM(
+            [
+                earlierTurn,
+                { role: 'assistant', content: 'Принято.' },
+                { role: 'user', content: `Запомни: ${meeting.args.content}` },
+            ],
+            context
+        );
+
+        expect(mod.executeToolCall).toHaveBeenCalledTimes(4);
+        expect(executed().at(-1)).toEqual({ name: meeting.name, args: meeting.args });
+    });
+});
+
 describe('core/llm advisor strategy', () => {
     it('removes an unsupported deletion claim and reports that nothing changed', async () => {
         const generateLLM = vi.fn().mockResolvedValue({
