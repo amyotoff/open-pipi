@@ -243,7 +243,7 @@ function truthfulNonExecutionMessage(latestUserMessage: string): string {
     return 'Not completed: no data-changing tool succeeded in this turn.';
 }
 
-function enforceExecutionIntegrity(
+export function enforceExecutionIntegrity(
     draft: string,
     latestUserMessage: string,
     successfulMutationKinds: Set<string>

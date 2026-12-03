@@ -1,6 +1,7 @@
 import { getDb, getTask, Task, updateSpacePolicy, upsertTask } from '../db';
 import { materializeAgentForSpace } from './agent-kernel';
 import { SeededTaskTemplate } from './assistant-pack';
+import { configureHeartbeatModel, describeHeartbeatModel, type HeartbeatModelChanges } from './heartbeat-model';
 import {
     activeInitiativeOverride,
     configureInitiativeRhythm,
@@ -29,7 +30,8 @@ export { RITUAL_WEEKDAYS, RitualWeekday };
 export const RITUAL_KEYS = ['morning', 'evening', 'weekly', 'initiative'] as const;
 export type RitualKey = (typeof RITUAL_KEYS)[number];
 
-export type RitualChanges = InitiativeRhythmChanges & { time_local?: string; weekday?: RitualWeekday };
+export type RitualChanges = InitiativeRhythmChanges &
+    HeartbeatModelChanges & { time_local?: string; weekday?: RitualWeekday };
 
 export type RitualSummary = {
     key: RitualKey;
@@ -42,6 +44,7 @@ export type RitualSummary = {
     schedule_value: string;
     last_run_at: string | null;
     initiative_schedule?: string;
+    heartbeat_model?: string;
 };
 
 type ResolvedRitual = {
@@ -171,6 +174,7 @@ function initiativeSummary(task: Task, now = new Date()): RitualSummary {
         status: task.status === 'active' && !enabled ? 'unavailable' : task.status,
         schedule_value: task.schedule_value,
         last_run_at: task.last_run_at,
+        heartbeat_model: describeHeartbeatModel(task.space_id),
         initiative_schedule: [
             `Ordinary rhythm: ${base ? describeInitiativeRule(base) : task.schedule_value} (${ordinaryTimeZone}).`,
             ordinaryTimeZone !== timeZone
@@ -258,25 +262,30 @@ export function configureRitualForSpace(spaceId: string, ritualKey: RitualKey, a
     }
 
     if (ritualKey === 'initiative') {
+        const heartbeatModel = configureHeartbeatModel(args);
         ensureDefaultAssistantTasksForSpace(spaceId);
         const task = getInitiativeTask(spaceId);
         if (!task) throw new Error('Initiative is not available in this space.');
         const { rhythm, legacy, timeZone } = resolveInitiativeTaskSchedule(task);
         const now = new Date();
-        const next = configureInitiativeRhythm(
-            rhythm,
-            legacy,
-            {
-                ...args,
-                base_times_local: args.base_times_local ?? (args.time_local ? [args.time_local] : undefined),
-                base_weekdays: args.base_weekdays ?? (args.weekday ? [args.weekday] : undefined),
-            },
-            timeZone,
-            now
-        );
+        const rhythmChanges = {
+            ...args,
+            base_times_local: args.base_times_local ?? (args.time_local ? [args.time_local] : undefined),
+            base_weekdays: args.base_weekdays ?? (args.weekday ? [args.weekday] : undefined),
+        };
+        const changesRhythm =
+            typeof args.enabled === 'boolean' ||
+            rhythmChanges.base_times_local !== undefined ||
+            rhythmChanges.base_weekdays !== undefined ||
+            args.override !== undefined ||
+            args.clear_override;
+        const next =
+            changesRhythm || heartbeatModel === undefined
+                ? configureInitiativeRhythm(rhythm, legacy, rhythmChanges, timeZone, now)
+                : undefined;
         const status = typeof args.enabled === 'boolean' ? (args.enabled ? 'active' : 'paused') : task.status;
         getDb().transaction(() => {
-            updateSpacePolicy(spaceId, { initiative_rhythm: next });
+            updateSpacePolicy(spaceId, { initiative_rhythm: next, heartbeat_model: heartbeatModel });
             if (task.status !== status) upsertTask({ ...task, status });
             appendTimelineEvent({
                 spaceId,
@@ -284,13 +293,20 @@ export function configureRitualForSpace(spaceId: string, ritualKey: RitualKey, a
                 refType: 'task',
                 refId: task.id,
                 summary: `Updated ritual "${task.title}".`,
-                details: { ritual_key: ritualKey, status, rhythm: next },
+                details: { ritual_key: ritualKey, status, rhythm: next, heartbeat_model: heartbeatModel },
             });
         })();
-        rescheduleInitiativeForSpace(spaceId);
+        if (next) rescheduleInitiativeForSpace(spaceId);
         return initiativeSummary({ ...task, status }, now);
     }
 
+    if (
+        args.heartbeat_preset !== undefined ||
+        args.heartbeat_model !== undefined ||
+        args.clear_heartbeat_model === true
+    ) {
+        throw new Error('The heartbeat model can only be set for the initiative ritual.');
+    }
     if (args.base_times_local || args.base_weekdays || args.override || args.clear_override) {
         throw new Error('Weekly times and temporary rhythms are only available for the initiative ritual.');
     }

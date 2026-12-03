@@ -9,6 +9,7 @@ import {
     getResident,
 } from '../db';
 import { resolveSpacePolicy } from '../core/policy';
+import { HEARTBEAT_PRESETS } from '../core/heartbeat-model';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
 import { logInfo, logWarn } from '../utils/logging';
 import {
@@ -27,7 +28,7 @@ type ExecutionContext = Partial<RuntimeExecutionContext>;
 
 function requireRitualAuthority(
     context?: ExecutionContext
-): { ok: true; spaceId: string } | { ok: false; message: string } {
+): { ok: true; spaceId: string; userId: string } | { ok: false; message: string } {
     if (!context?.userId) {
         return { ok: false, message: '[TOOL_RESULT] Ritual management requires an active chat context.' };
     }
@@ -49,7 +50,7 @@ function requireRitualAuthority(
         return { ok: false, message: '[TOOL_RESULT] You do not have permission to manage rituals in this space.' };
     }
 
-    return { ok: true, spaceId };
+    return { ok: true, spaceId, userId: context.userId };
 }
 
 function formatRitualLine(ritual: RitualSummary): string {
@@ -58,7 +59,7 @@ function formatRitualLine(ritual: RitualSummary): string {
 
     return `- ${ritual.key}
   ${ritual.title}
-  ${schedule}
+  ${schedule}${ritual.heartbeat_model ? `\n  ${ritual.heartbeat_model}` : ''}
   Status: ${ritual.status}${lastRun}`;
 }
 
@@ -85,7 +86,7 @@ const skill: SkillManifest = {
         {
             name: 'ritual_configure',
             description:
-                'Configure a ritual in this space. Use initiative for the ordinary schedule of independent reviews, a single temporary rhythm, or a return to the ordinary rhythm. Exact reminders have their own tools.',
+                'Configure a ritual in this space. Use initiative for the heartbeat model, the ordinary review schedule, or a single temporary rhythm. Exact reminders have their own tools.',
             parameters: {
                 type: Type.OBJECT,
                 properties: {
@@ -153,6 +154,30 @@ const skill: SkillManifest = {
                         type: Type.BOOLEAN,
                         description: 'Initiative only. End the temporary rhythm now and return to the ordinary rhythm.',
                     },
+                    heartbeat_preset: {
+                        type: Type.STRING,
+                        enum: Object.keys(HEARTBEAT_PRESETS),
+                        description:
+                            'Initiative only. Use bison-31b for Bison 31B or liquid-d1.3-ultra for Liquid d1.3 Ultra.',
+                    },
+                    heartbeat_model: {
+                        type: Type.OBJECT,
+                        description: 'Initiative only. Set a specific model from an already configured provider.',
+                        properties: {
+                            provider: { type: Type.STRING, enum: ['openrouter', 'openai', 'anthropic', 'gemini'] },
+                            model: { type: Type.STRING, description: 'Exact model ID from that provider catalog.' },
+                            protocol: {
+                                type: Type.STRING,
+                                enum: ['chat', 'decisions'],
+                                description: 'Use decisions for an OpenRouter Decisions model. Chat is the default.',
+                            },
+                        },
+                        required: ['provider', 'model'],
+                    },
+                    clear_heartbeat_model: {
+                        type: Type.BOOLEAN,
+                        description: 'Initiative only. Clear the space model and inherit the server heartbeat default.',
+                    },
                 },
                 required: ['ritual_key'],
             },
@@ -189,6 +214,13 @@ const skill: SkillManifest = {
         async ritual_configure(args: RitualChanges & { ritual_key: RitualKey }, context?: ExecutionContext) {
             const access = requireRitualAuthority(context);
             if (!access.ok) return access.message;
+            const changesModel =
+                args.heartbeat_preset !== undefined ||
+                args.heartbeat_model !== undefined ||
+                args.clear_heartbeat_model === true;
+            if (changesModel && !memberHasTrustFlag(access.spaceId, access.userId, 'can_change_policies')) {
+                return '[TOOL_RESULT] You do not have permission to change the heartbeat model in this space.';
+            }
 
             try {
                 const { ritual_key, base_times_local, base_weekdays, override, ...changes } = args;
@@ -207,7 +239,7 @@ const skill: SkillManifest = {
                     ritual.initiative_schedule ||
                     `Schedule: ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)}`;
                 return `[TOOL_RESULT] Ritual "${ritual.title}" updated.
-${schedule}
+${schedule}${ritual.heartbeat_model ? `\n${ritual.heartbeat_model}` : ''}
 Status: ${ritual.status}`;
             } catch (error: any) {
                 return `[TOOL_RESULT] ${error.message}`;

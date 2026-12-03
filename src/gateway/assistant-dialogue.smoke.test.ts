@@ -40,6 +40,44 @@ function decision(name: string, args: Record<string, unknown>, reply: string) {
     });
 }
 
+function heartbeatAct(signalRef: string, reason: string, text: string) {
+    model.mockImplementationOnce(async (request) => {
+        const [tool] = request.tools ?? [];
+        expect(request.tools?.map(({ name }) => name)).toEqual(['propose_heartbeat_step']);
+        expect(tool?.parameters?.properties?.signalRef?.enum).toContain(signalRef);
+        return response('', [
+            {
+                id: 'heartbeat-choice',
+                name: 'propose_heartbeat_step',
+                args: { type: 'ACT', signalRef, reason, text },
+            },
+        ]);
+    });
+}
+
+function nativeHeartbeatChoice(modelId: string, criterionPrefix: string) {
+    vi.stubEnv('LLM_HEARTBEAT_MODEL', modelId);
+    vi.stubEnv('LLM_HEARTBEAT_PROTOCOL', 'decisions');
+    const fetchDecision = vi.fn(async (url: string, init: RequestInit) => {
+        const request = new Request(url, init);
+        const body = await request.json();
+        expect(request.url).toBe('https://openrouter.ai/api/alpha/decisions');
+        expect(body.model).toBe(modelId);
+        const { type, criteria } = body.questions.next_step as { type: string; criteria: Record<string, string> };
+        expect(type).toBe('choice');
+        expect(Object.values(criteria).some((entry) => entry.startsWith('ACT for signal [reminder:'))).toBe(false);
+        const choice = Object.keys(criteria).find((key) => criteria[key].startsWith(criterionPrefix));
+        expect(choice).toBeDefined();
+        return Response.json({
+            model: modelId,
+            answers: { next_step: { type: 'choice', choice } },
+            usage: { input_tokens: 300, output_tokens: 0, cost: 0.0000126 },
+        });
+    });
+    vi.stubGlobal('fetch', fetchDecision);
+    return fetchDecision;
+}
+
 async function say(owner: number, text: string) {
     // Ensure a stable order for independent turns on the synthetic clock.
     vi.setSystemTime(Date.now() + 1000);
@@ -67,6 +105,10 @@ beforeEach(async () => {
     vi.stubEnv('OWNER_TG_IDS', '101,202');
     vi.stubEnv('TZ', 'UTC');
     vi.stubEnv('BOOTSTRAP_GROUNDING', 'jeeves_starter');
+    vi.stubEnv('LLM_HEARTBEAT_PROVIDER', 'openrouter');
+    vi.stubEnv('LLM_HEARTBEAT_MODEL', 'google/gemini-2.5-flash');
+    vi.stubEnv('LLM_HEARTBEAT_PROTOCOL', 'chat');
+    vi.stubEnv('OPENROUTER_API_KEY', 'fixture-key');
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date(friday + 'T13:00:00Z'));
     vi.resetModules();
@@ -80,6 +122,7 @@ afterEach(() => {
     db.closeDatabase();
     vi.useRealTimers();
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     rmSync(directory, { recursive: true, force: true });
 });
 
@@ -89,7 +132,6 @@ describe('Telegram assistant dialogue replay', () => {
         db.ensureTelegramSpace('101', 'private', 'Test');
         tasks.ensureDefaultAssistantTasks('101');
         const taskId = tasks.buildSeededTaskId('telegram:101', 'daily_initiative');
-        model.mockResolvedValue(response('[NO_SEND]'));
         for (let i = 0; i < slots; i++) {
             const slot = new Date(friday + 'T09:00:00Z');
             slot.setUTCHours(9 + i);
@@ -108,7 +150,7 @@ describe('Telegram assistant dialogue replay', () => {
         expect(requests).toBe(0);
     });
 
-    it('delivers the explicit estimate reminder in its own chat while an initiative review stays quiet', async () => {
+    it('delivers the explicit estimate reminder in its own chat while a native Decisions review stays quiet', async () => {
         const at = friday + 'T14:00:00Z';
         decision('automations', { operation: 'set_reminder', content: 'Проверить смету', remind_at: at }, 'Записал.');
         await say(101, 'Напомни сегодня в 14:00 UTC проверить смету.');
@@ -120,16 +162,68 @@ describe('Telegram assistant dialogue replay', () => {
 
         const { ensureDefaultAssistantTasks, runAssistantTask } = await import('../core/tasks');
         ensureDefaultAssistantTasks('101');
-        model.mockResolvedValueOnce(response('[NO_SEND]'));
-        vi.setSystemTime(new Date(at));
-        await runAssistantTask('task:telegram:101:daily_initiative');
+        const fetchDecision = nativeHeartbeatChoice('liquid/d1.3-ultra', 'FINISH for signal [reminder:');
+        const chatRequests = model.mock.calls.length;
+        const slot = new Date(Date.parse(at) - 60_000);
+        vi.setSystemTime(slot);
+        await runAssistantTask('task:telegram:101:daily_initiative', slot);
+        expect(fetchDecision).toHaveBeenCalledTimes(1);
+        expect(model).toHaveBeenCalledTimes(chatRequests);
         expect(queued('telegram:101')).toEqual(beforeDue);
-        expect(db.getTaskRuns('task:telegram:101:daily_initiative')[0].result).toBe('no_send');
+        expect(db.getTaskRuns('task:telegram:101:daily_initiative')[0].result).toBe('finished');
         const { checkReminders } = await import('../agents/reminders');
+        vi.setSystemTime(new Date(at));
         await checkReminders();
         await checkReminders();
         expect(queued('telegram:101').slice(beforeDue.length)).toEqual([expect.stringContaining('Проверить смету')]);
         expect(queued('telegram:202')).toEqual([]);
+    });
+
+    it('writes and queues one message from the signal selected by native Bison Decisions', async () => {
+        const { ensureDefaultAssistantTasks, runAssistantTask } = await import('../core/tasks');
+        const work = db.ensureTelegramSpace('101', 'private', 'Test');
+        ensureDefaultAssistantTasks('101');
+        const slot = new Date(friday + 'T13:00:00Z');
+        for (const [id, content] of [
+            ['estimate-source', 'The estimate is 1,300 EUR against a 1,000 EUR budget.'],
+            ['unrelated-message', 'The travel pickup is at 6 pm.'],
+        ]) {
+            db.storeMessage({
+                id,
+                space_id: work.id,
+                channel_ref: work.external_ref,
+                sender_id: '101',
+                content,
+                timestamp: new Date(slot.getTime() - 1000).toISOString(),
+                is_bot: 0,
+            });
+        }
+        const fetchDecision = nativeHeartbeatChoice('baseten/bison-1', 'ACT for signal [message:estimate-source]');
+        const update = 'The estimate is 300 EUR over the agreed budget.';
+        model.mockImplementationOnce(async (request) => {
+            expect(request.tools ?? []).toHaveLength(0);
+            const prompt = request.messages.map(({ content }) => content).join('\n');
+            expect(prompt).toContain('1,300 EUR against a 1,000 EUR budget');
+            expect(prompt).not.toContain('The travel pickup');
+            return response(update);
+        });
+
+        const taskId = 'task:telegram:101:daily_initiative';
+        await runAssistantTask(taskId, slot);
+        await runAssistantTask(taskId, slot);
+        expect(fetchDecision).toHaveBeenCalledTimes(1);
+        expect(model).toHaveBeenCalledTimes(1);
+        expect(queued(work.id)).toEqual([update]);
+        const recorded = db
+            .getDb()
+            .prepare('SELECT model, input_tokens, output_tokens, cost_usd FROM token_usage')
+            .all();
+        expect(recorded).toContainEqual({
+            model: 'baseten/bison-1',
+            input_tokens: 300,
+            output_tokens: 0,
+            cost_usd: 0.0000126,
+        });
     });
 
     it('uses a temporary rhythm set in chat, explains the timer, and restores the base after restart', async () => {
@@ -171,7 +265,11 @@ describe('Telegram assistant dialogue replay', () => {
             is_bot: 0,
         });
         const beforeWake = model.mock.calls.length;
-        model.mockResolvedValueOnce(response('Смета выше согласованного лимита на 300 EUR.'));
+        heartbeatAct(
+            'message:estimate',
+            'В сообщении появилась новая сумма сметы выше лимита.',
+            'Смета выше согласованного лимита на 300 EUR.'
+        );
         await vi.advanceTimersByTimeAsync(60_000);
         expect(model).toHaveBeenCalledTimes(beforeWake + 1);
         expect(queued(work).at(-1)).toContain('300 EUR');

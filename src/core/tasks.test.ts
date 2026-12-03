@@ -54,24 +54,34 @@ afterEach(async () => {
         db.closeDatabase();
     } catch {}
     process.env = { ...ORIGINAL_ENV };
-    vi.doUnmock('./llm');
+    vi.doUnmock('./llm-gateway');
     vi.restoreAllMocks();
     vi.resetModules();
 });
 
 describe('core/tasks', () => {
     it('schedules twelve temporary reviews and resumes the local ordinary rhythm after a restart', async () => {
+        const model = vi.fn<typeof import('./llm-gateway').generateLLM>();
+        model.mockResolvedValue({
+            text: '',
+            toolCalls: [
+                {
+                    id: 'monday-choice',
+                    name: 'propose_heartbeat_step',
+                    args: { type: 'FINISH', signalRef: 'message:monday-estimate', reason: 'The review is complete.' },
+                },
+            ],
+            message: { role: 'assistant', content: '' },
+            sources: [],
+            usage: { inputTokens: 0, outputTokens: 0 },
+        });
+        vi.doMock('./llm-gateway', () => ({ generateLLM: model }));
         const { db, tasks, mocks } = await loadTasksModule();
         const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
-        const model = vi.fn<typeof import('./llm').processWithLLM>().mockResolvedValue({ text: '[NO_SEND]' });
-        vi.doMock('./llm', async (importOriginal) => ({
-            ...(await importOriginal<typeof import('./llm')>()),
-            processWithLLM: model,
-        }));
-        const realButler = await vi.importActual<typeof import('../agents/butler')>('../agents/butler');
-        mocks.handleButlerMessage.mockImplementation(async (input) =>
-            input.scheduledInitiative ? realButler.handleButlerMessage(input) : { status: 'no_send' }
-        );
+        process.env.LLM_HEARTBEAT_PROVIDER = 'openrouter';
+        process.env.LLM_HEARTBEAT_MODEL = 'google/gemini-2.5-flash';
+        process.env.LLM_HEARTBEAT_PROTOCOL = 'chat';
+        process.env.OPENROUTER_API_KEY = 'fixture-key';
         vi.useFakeTimers();
         vi.setSystemTime(new Date('2026-12-04T07:55:00Z'));
         const work = db.ensureTelegramSpace('rhythm-work', 'group', 'Work');
@@ -112,7 +122,6 @@ describe('core/tasks', () => {
             }),
         ]);
         expect(model).not.toHaveBeenCalled();
-        expect(mocks.handleButlerMessage.mock.calls.some(([input]) => input.scheduledInitiative)).toBe(false);
 
         vi.setSystemTime(new Date('2026-12-07T07:59:00Z'));
         db.storeMessage({
@@ -131,12 +140,17 @@ describe('core/tasks', () => {
         expect(schedule).not.toContain('Temporary rhythm:');
         await vi.advanceTimersByTimeAsync(60_000);
         expect(model).toHaveBeenCalledTimes(1);
-        expect(model.mock.calls[0][0].at(-1)?.content).toContain('message:monday-estimate');
+        const request = model.mock.calls[0][0];
+        expect(request.tools?.[0].name).toBe('propose_heartbeat_step');
+        expect(request.messages.at(-1)?.content).toContain('message:monday-estimate');
+        expect(
+            mocks.handleButlerMessage.mock.calls.some(([input]) => input.taskId?.endsWith(':daily_initiative'))
+        ).toBe(false);
         expect(getInitiativeReviews(db, work.id)).toEqual([
             ...workReviews,
             expect.objectContaining({
                 slot: '2026-12-07T08:00:00.000Z',
-                outcome: 'no_send',
+                outcome: 'finished',
                 reasonRef: 'message:monday-estimate',
                 rule: 'Ordinary rhythm: 09:00, 17:00 on mon, tue, wed, thu, fri.',
                 timeZone: 'Europe/Rome',
