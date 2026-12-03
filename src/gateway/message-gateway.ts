@@ -19,6 +19,7 @@ import { evaluateAuthorityGuard } from '../core/authority-guard';
 import { addSpanAttributes, addSpanEvent, recordInboundMessage, withSpan } from '../observability';
 import { resolveSpaceOperationalSettings } from '../core/space-preferences';
 import { handleButlerMessage, handleButlerPhoto } from '../agents/butler';
+import { beginForegroundTurn } from '../core/space-turns';
 import { resolveTransportBinding } from './binding-resolver';
 import { resolveParticipant } from './participant-resolver';
 import { evaluateParticipation, shouldHandlePrimaryGroupMessage } from './participation';
@@ -172,6 +173,7 @@ function resolveReplyTargetParticipantId(message: IncomingMessage): string | und
  * racing deliveries of the same event therefore still produce one run.
  */
 export async function handleIncoming(message: IncomingMessage, options?: HandleIncomingOptions): Promise<void> {
+    let finishTurn: (() => void) | undefined;
     await withSpan(
         'gateway.message',
         {
@@ -311,6 +313,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             addSpanAttributes({ 'app.channel_mode': settings.channel_mode });
             if (settings.channel_mode !== 'full') return;
 
+            finishTurn = beginForegroundTurn(space.id);
             if (voice) {
                 if (!participation.isDirect && !participation.isPrimaryGroup) return;
                 let transcript: string | null = null;
@@ -466,5 +469,5 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 ...(participation.groupMode === 'external' ? { suppressNoSend: true } : {}),
             });
         }
-    );
+    ).finally(() => finishTurn?.());
 }

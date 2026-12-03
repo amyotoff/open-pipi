@@ -349,7 +349,7 @@ function claimDailyCostNotice(tier: 'near_limit' | 'over_limit'): boolean {
 export async function processWithLLM(
     messages: LLMMessage[],
     context: RuntimeExecutionContext
-): Promise<{ text: string }> {
+): Promise<{ text: string; failure?: string }> {
     const latestUserMessage = messages.filter((message) => message.role === 'user').pop()?.content || '';
     return await withSpan(
         'llm.process',
@@ -383,8 +383,11 @@ export async function processWithLLM(
                     addSpanAttributes({ 'app.llm.blocked': true, 'app.llm.block_reason': blocked });
                     logWarn('LLM', 'blocked_by_guard', { reason: blocked });
                     const offline = tryOfflineFallback(latestUserMessage);
-                    if (offline) return { text: offline };
-                    return { text: `LLM сейчас недоступен: ${blocked}` };
+                    if (offline && !context.scheduledInitiative) return { text: offline };
+                    return {
+                        text: `LLM сейчас недоступен: ${blocked}`,
+                        ...(context.scheduledInitiative ? { failure: blocked } : {}),
+                    };
                 }
 
                 const originalSystemInstruction = messages.find((m) => m.role === 'system')?.content;
@@ -646,12 +649,14 @@ export async function processWithLLM(
                     if (toolsExposed) {
                         return {
                             text: `Маршрут инструментов ${executorProvider}/${executorModel} сейчас недоступен. Проверь ${LLM_KEY_ENV[executorProvider]} и настройки маршрута.`,
+                            ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                         };
                     }
                     const offline = tryOfflineFallback(latestUserMessage);
-                    if (offline) return { text: offline };
+                    if (offline && !context.scheduledInitiative) return { text: offline };
                     return {
                         text: 'Сейчас не удалось получить ответ от модели. Проверь LLM/Ollama и попробуй ещё раз.',
+                        ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                     };
                 }
 
@@ -1051,7 +1056,10 @@ export async function processWithLLM(
                     }, 2000);
                 }
 
-                return { text: textResponse };
+                return {
+                    text: textResponse,
+                    ...(context.scheduledInitiative && !textResponse ? { failure: finalStatus } : {}),
+                };
             } catch (error: any) {
                 finalStatus = 'runtime_error';
                 recordActiveSpanException(error);
@@ -1059,6 +1067,7 @@ export async function processWithLLM(
                 reportOperationalFailure('llm', error.message || 'unknown LLM error');
                 return {
                     text: 'Произошла ошибка при обработке запроса. Подробности записаны в лог; попробуй ещё раз через минуту.',
+                    ...(context.scheduledInitiative ? { failure: 'runtime error' } : {}),
                 };
             } finally {
                 recordLlmRequest(Date.now() - startedMs, {

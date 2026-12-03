@@ -49,7 +49,11 @@ describe('agents/reminders', () => {
         await mod.checkReminders();
 
         const row = db.prepare('SELECT status FROM reminders WHERE id = 1').get() as any;
-        expect(mod.sendMessageToChat).toHaveBeenCalledWith('chat-1', expect.stringContaining('Take medicine'));
+        expect(mod.sendMessageToChat).toHaveBeenCalledWith(
+            'chat-1',
+            expect.stringContaining('Take medicine'),
+            expect.objectContaining({ idempotencyKey: expect.stringMatching(/^reminder:1:/) })
+        );
         expect(row.status).toBe('done');
         expect(mod.logEvent).toHaveBeenCalledWith('reminder_fired', expect.any(Object));
     });
@@ -91,7 +95,11 @@ describe('agents/reminders', () => {
         const mod = await loadModule();
         await mod.checkReminders();
 
-        expect(mod.sendMessageToChat).toHaveBeenCalledWith('chat-1', expect.stringContaining('Prepare standup notes'));
+        expect(mod.sendMessageToChat).toHaveBeenCalledWith(
+            'chat-1',
+            expect.stringContaining('Prepare standup notes'),
+            expect.objectContaining({ idempotencyKey: expect.stringMatching(/^reminder:1:/) })
+        );
     });
 
     it('reschedules recurring reminders after they fire', async () => {
@@ -118,7 +126,11 @@ describe('agents/reminders', () => {
             await mod.checkReminders();
 
             const row = db.prepare('SELECT status, remind_at, schedule_value FROM reminders WHERE id = 1').get() as any;
-            expect(mod.sendMessageToChat).toHaveBeenCalledWith('chat-1', expect.stringContaining('Daily stretch'));
+            expect(mod.sendMessageToChat).toHaveBeenCalledWith(
+                'chat-1',
+                expect.stringContaining('Daily stretch'),
+                expect.objectContaining({ idempotencyKey: expect.stringMatching(/^reminder:1:/) })
+            );
             expect(row.status).toBe('pending');
             expect(row.schedule_value).toBe('0 9 * * *');
             expect(new Date(row.remind_at).getTime()).toBeGreaterThan(Date.now());
@@ -175,7 +187,8 @@ describe('agents/reminders', () => {
             const row = db.prepare('SELECT status, remind_at FROM reminders WHERE id = 1').get() as any;
             expect(mod.sendMessageToChat).toHaveBeenCalledWith(
                 'chat-nyc',
-                expect.stringContaining('Reminder: Daily stretch')
+                expect.stringContaining('Reminder: Daily stretch'),
+                expect.objectContaining({ idempotencyKey: 'reminder:1:2026-03-30T13:00:00.000Z' })
             );
             expect(row.status).toBe('pending');
             expect(row.remind_at).toBe('2026-03-31T13:00:00.000Z');
@@ -288,7 +301,7 @@ describe('agents/reminders', () => {
         expect(mod.sendMessageToChat).not.toHaveBeenCalled();
         expect(row.status).toBe('done');
         expect(mod.logEvent).toHaveBeenCalledWith(
-            'reminder_fired',
+            'reminder_suppressed',
             expect.objectContaining({ space_id: 'telegram:chat-off' })
         );
     });

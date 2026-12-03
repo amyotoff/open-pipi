@@ -28,6 +28,7 @@ import { resolveSpacePolicy } from './policy';
 import { resolveSpaceOperationalSettings } from './space-preferences';
 import { AuditMode, normalizeAuditMode } from './tool-execution';
 import { appendTimelineEvent } from './timeline';
+import { runScheduledInitiative, type ScheduledInitiativeRule } from './initiative';
 
 type SeededTaskSpec = {
     id: string;
@@ -646,9 +647,21 @@ async function runPromptTask(task: Task): Promise<string> {
     return 'sent:assistant_prompt';
 }
 
-export async function runAssistantTask(taskId: string): Promise<void> {
+export async function runAssistantTask(
+    taskId: string,
+    scheduledSlot?: Date,
+    schedule?: ScheduledInitiativeRule
+): Promise<void> {
     const task = getTask(taskId);
     if (!task || task.status !== 'active') return;
+    if (
+        scheduledSlot &&
+        task.id === buildSeededTaskId(task.space_id, 'daily_initiative') &&
+        task.created_by === SYSTEM_TASK_CREATOR &&
+        task.kind === 'assistant_prompt'
+    ) {
+        return runScheduledInitiative(task, scheduledSlot, getTaskDeadlineAt, schedule);
+    }
 
     const startedAt = new Date().toISOString();
     const startedMs = Date.now();

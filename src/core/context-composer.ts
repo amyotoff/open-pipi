@@ -30,6 +30,7 @@ import { getGroundingContext } from './grounding-context';
 import { buildWikiContextBlock } from './brain-query';
 import { buildStateContextBlock } from './brain-state-context';
 import { logInfo } from '../utils/logging';
+import { getInitiativeExplanation } from './initiative-receipt';
 
 /**
  * Build a human-readable chat type label so the LLM always knows
@@ -439,11 +440,15 @@ export interface ComposeConversationInput {
     senderId: string;
     channelRef?: string;
     messageLimit?: number;
+    scheduledPrompt?: string;
 }
 
 export function composeConversationContext(input: ComposeConversationInput): ConversationContext {
     const { spaceId, senderId, messageLimit = 40 } = input;
-    const recentMessages = filterOperationalHistory(getRecentMessagesForSpace(spaceId, messageLimit), senderId);
+    const recentMessages = filterOperationalHistory(
+        getRecentMessagesForSpace(spaceId, messageLimit),
+        input.scheduledPrompt ? '' : senderId
+    );
     const space = getSpace(spaceId);
     const assistantAgent = materializeAgentForSpace(spaceId);
     const systemPrompt = assistantAgent.system_prompt;
@@ -591,6 +596,16 @@ export function composeConversationContext(input: ComposeConversationInput): Con
         privateContinuityBlock,
     ];
 
+    if (
+        input.scheduledPrompt ||
+        /(?:почему|зачем).{0,55}(?:написал|приш[её]л|проснул|сообщил)|(?:why|what prompted).{0,55}(?:message|post|write|wake|reach out)/i.test(
+            latestUserText
+        )
+    ) {
+        const initiative = getInitiativeExplanation(spaceId);
+        if (initiative) systemParts.push(`\n[LAST_SCHEDULED_INITIATIVE]\n${initiative}`);
+    }
+
     if (lastFailureReceipt) {
         const toolLines =
             lastFailureReceipt.tools.length > 0
@@ -717,6 +732,7 @@ Linked artifacts: ${formatLinkList(activeProject.linked_artifacts)}`);
     const omittedMessages = startIndex;
 
     llmMessages.push(...trimmedHistory);
+    if (input.scheduledPrompt) llmMessages.push({ role: 'user', content: input.scheduledPrompt });
 
     logInfo('CONTEXT', 'window_prepared', {
         space_id: spaceId,
