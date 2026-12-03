@@ -24,6 +24,11 @@ export interface CapabilityMeta {
 }
 
 export interface SkillToolMeta {
+    /** Use a verified receipt instead of model prose for the outcome of an attempted action. */
+    action_receipt?: {
+        /** Canonical target for preventing a repeat after an uncertain result. */
+        retryTarget?: (args: Record<string, unknown>) => string | undefined;
+    };
     run_mode?: CapabilityMeta['run_mode'];
     approval?: CapabilityMeta['approval'];
     approval_action?: string;
@@ -48,6 +53,13 @@ export interface SkillManifest {
     handlers: Record<string, (args: any, context?: RuntimeExecutionContext) => Promise<string>>;
     /** Pure argument validation/canonicalization performed before central approval. */
     preflight?: Record<string, (args: any) => Record<string, unknown>>;
+    /** Cheap local configuration check, with no network or optional dependencies. */
+    isAvailable?: () => boolean;
+    /** Legacy operations for inline tools that do not require approval. */
+    automationAliases?: Record<
+        string,
+        { tool: string; args: (args: Record<string, unknown>) => Record<string, unknown> }
+    >;
     crons?: CronJob[];
     migrations?: string[];
     init?: () => Promise<void>;

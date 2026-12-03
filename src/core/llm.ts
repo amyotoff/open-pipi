@@ -33,7 +33,7 @@ import {
 } from '../observability';
 
 // Tools that take a long time and warrant a "working on it" heads-up
-const LONG_RUNNING_TOOLS = new Set(['groceries_search', 'browse_web', 'webrun_execute', 'web', 'family_delegate']);
+const LONG_RUNNING_TOOLS = new Set(['browse_web', 'webrun_execute', 'web', 'family_delegate']);
 
 const ADVISOR_TOOL_NAME = 'consult_advisor';
 const MAX_ADVISOR_CONTEXT_TURNS = 8;
@@ -407,7 +407,7 @@ export async function processWithLLM(
                     conversationHistory.push({ role: 'user', content: 'Start.' });
                 }
 
-                const { getRegisteredToolsForContext, getRegisteredHandlersForContext } =
+                const { getRegisteredToolsForContext, getRegisteredHandlersForContext, getActionReceiptPolicyForTool } =
                     await import('../skills/_registry');
                 const registeredSkillTools = getRegisteredToolsForContext(context);
                 const hasExplicitToolAllowlist = Array.isArray(context.allowedTools);
@@ -803,7 +803,7 @@ export async function processWithLLM(
                 const successfulMutationKinds = new Set<string>();
                 const successfulMutatingTools = new Set<string>();
                 const verifiedReports: string[] = [];
-                const uncertainCallTargets = new Set<string>();
+                const uncertainTargets = new Set<string>();
                 const executionReceipt: Array<{
                     tool: string;
                     status: 'completed' | 'failed';
@@ -885,13 +885,14 @@ export async function processWithLLM(
                     for (const call of response.toolCalls) {
                         let result: string;
                         let receipt: ActionReceipt | undefined;
-                        const phoneCall = call.name === 'delegate_phone_call';
-                        const callTarget = phoneCall ? String(call.args.phone ?? '').trim() : '';
+                        const receiptPolicy = getActionReceiptPolicyForTool(call.name);
+                        const target = receiptPolicy?.retryTarget?.(call.args);
+                        const targetKey = target ? `${call.name}:${target}` : undefined;
                         const reminder =
                             call.name === 'reminder_set' ||
                             (call.name === 'automations' && call.args.operation === 'set_reminder');
 
-                        if (phoneCall && uncertainCallTargets.has(callTarget)) {
+                        if (targetKey && uncertainTargets.has(targetKey)) {
                             toolResults.push({
                                 role: 'tool',
                                 toolCallId: call.id,
@@ -905,15 +906,12 @@ export async function processWithLLM(
                             result = await executeToolCall({
                                 toolName: call.name,
                                 toolArgs: call.args,
-                                context:
-                                    phoneCall || reminder
-                                        ? {
-                                              ...context,
-                                              reportActionReceipt: (value) => {
-                                                  receipt = value;
-                                              },
-                                          }
-                                        : context,
+                                context: {
+                                    ...context,
+                                    reportActionReceipt: (value) => {
+                                        receipt = value;
+                                    },
+                                },
                                 handlers,
                                 metaHandler: metaToolHandler,
                             });
@@ -927,24 +925,18 @@ export async function processWithLLM(
 
                         if (receipt) {
                             verifiedReports.push(formatActionReceipt(receipt));
-                            if (
-                                receipt.action === 'phone_call' &&
-                                (receipt.status === 'submission_unknown' || receipt.status === 'result_unknown')
-                            ) {
-                                uncertainCallTargets.add(callTarget);
-                            }
-                        } else if (phoneCall || reminder) {
+                            if (receipt.retryBlocked && targetKey) uncertainTargets.add(targetKey);
+                        } else if (receiptPolicy || reminder) {
                             const detail = result.replace(/^\[TOOL_(?:RESULT|ERROR)\]\s*/u, '').trim();
                             verifiedReports.push(
-                                phoneCall ? detail : `Reminder creation was not confirmed.${detail ? ` ${detail}` : ''}`
+                                reminder ? `Reminder creation was not confirmed.${detail ? ` ${detail}` : ''}` : detail
                             );
                         }
 
                         const mutationKinds = inferMutationKinds(call.name, call.args);
                         const toolSucceeded = receipt
-                            ? receipt.action === 'reminder' ||
-                              (receipt.status === 'ended' && receipt.goalAchieved === true)
-                            : !phoneCall && !reminder && isSuccessfulMutationResult(result);
+                            ? receipt.completed
+                            : !receiptPolicy && !reminder && isSuccessfulMutationResult(result);
                         if (mutationKinds.size > 0 && toolSucceeded) {
                             successfulMutatingTools.add(call.name);
                             for (const kind of mutationKinds) {

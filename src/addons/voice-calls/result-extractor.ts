@@ -33,12 +33,16 @@ export function extractCallResult(
 ): CallResultContract {
     const custom = analysis?.custom_analysis_data;
 
-    if (!transcript && !analysis?.call_summary) {
+    const disconnection = statusFromDisconnection(disconnectionReason);
+    if (analysis?.in_voicemail) return notConnected(taskType, 'voicemail');
+    if (disconnection === 'no_answer' || disconnectionReason?.includes('error')) {
         return notConnected(taskType, disconnectionReason);
     }
-
     if (custom && Object.keys(custom).length > 0) {
         return fromExtractedFields(custom, analysis!, taskType);
+    }
+    if (!transcript && !analysis?.call_summary) {
+        return notConnected(taskType, disconnectionReason);
     }
 
     return fromSummaryOnly(analysis, taskType, disconnectionReason);

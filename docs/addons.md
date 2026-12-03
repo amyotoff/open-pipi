@@ -8,17 +8,17 @@ runs. It gets a task contract going in and returns a result contract coming out.
 
 The voice-calls addon is both, which is why it is the worked example here. Everything below is real
 code you can read: [`src/addons/voice-calls/`](../src/addons/voice-calls/) and
-[`src/skills/phone.skill.ts`](../src/skills/phone.skill.ts).
+[`phone.skill.ts`](../src/addons/voice-calls/phone.skill.ts).
 
 ---
 
 ## Part 1 — What makes something an addon
 
-Three gates, and all three must open before a single line of addon code runs:
+Three gates must open before the provider places a call:
 
 | Gate | Where it lives | Closed by default? |
 | --- | --- | --- |
-| The pack must enable the capability | `enabled_capabilities` in the pack's `agent.md` | Yes — no built-in pack lists `phone` |
+| The pack must enable the capability | `enabled_capabilities` in the pack's `skills.md` | Yes — no built-in pack lists `phone` |
 | The provider must be configured | environment variables | Yes — no defaults |
 | The owner must approve the action | `toolMeta.approval: 'explicit'` | Yes — per call |
 
@@ -161,19 +161,18 @@ reference the variables the addon injects: `{{goal}}`, `{{contact_name}}`, `{{mu
 
 ### 3. Enable the capability in a pack
 
-In your pack's `agent.md` frontmatter:
+In your pack's `skills.md` frontmatter:
 
 ```json
 { "enabled_capabilities": ["phone"] }
 ```
 
-Until you do this the skill is registered but invisible to the model.
+The tool becomes available only when the pack includes it and the provider has local configuration. The SDK is still loaded only after approval.
 
 ### 4. Check it is on
 
-Ask the assistant to make a call. Without configuration it answers plainly rather than failing:
-
-> Calling is not configured on this install, so no call was placed.
+Ask the assistant to prepare a call. Review the recipient, purpose, details, fallback and authority before you approve.
+An install without provider configuration or with a zero daily call limit does not offer the phone tool.
 
 ### What it costs, and what stops it
 
@@ -201,8 +200,20 @@ Approval prompts name the arguments that change the decision, so the question is
 A tool declares which arguments matter via `approval_detail_fields`. Without it the owner is asked
 to approve a *category* of action, which is not a decision anyone can make.
 
-Note that an approval is cached per action class for two minutes. Within that window further calls
-do not re-prompt.
+Approval is bound to the exact normalized brief, including its limits and fallback. An approval resumes
+that stored brief and is consumed after one execution. A different or repeated call requires its own approval.
+
+---
+
+## Store shopping
+
+The local list (`shopping_*`) works without a store and preserves the existing list commands.
+`store_shopping` is a distinct capability for finding store offers and preparing checkout.
+For a local simulation, include `store_shopping` in your pack's `skills.md` and set
+`PIPI_DEMO_SHOPPING=1`. Its two offline fixtures quote EUR and GBP, with different terms,
+availability and fees. The sample links point to reserved example domains. The module
+prepares a priced cart and hands back a checkout link. The user completes checkout when
+a real store adapter is supplied. Neither the fixture nor the module submits an order or pays.
 
 ---
 

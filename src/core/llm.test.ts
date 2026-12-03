@@ -14,6 +14,7 @@ async function loadLlm(options?: {
     backingToolNames?: string[];
     toolResults?: Record<string, string>;
     toolReceipts?: Record<string, ActionReceipt>;
+    receiptPolicy?: { retryTarget?: (args: Record<string, unknown>) => string };
     dailyCost?: number;
 }) {
     vi.resetModules();
@@ -95,6 +96,7 @@ async function loadLlm(options?: {
     vi.doMock('../skills/_registry', () => ({
         getRegisteredToolsForContext: vi.fn(() => options?.registeredTools || []),
         getRegisteredHandlersForContext: vi.fn(() => ({})),
+        getActionReceiptPolicyForTool: vi.fn(() => options?.receiptPolicy),
     }));
     vi.doMock('./llm-gateway', () => ({
         generateLLM: async (request: any) => {
@@ -268,7 +270,7 @@ describe('core/llm advisor strategy', () => {
                 reminder_set: '[TOOL_RESULT] Reminder set (ID: 42) for 2026-07-30 15:00.',
             },
             toolReceipts: {
-                reminder_set: { action: 'reminder', status: 'created', id: '42', schedule: '2026-07-30 15:00.' },
+                reminder_set: { message: 'Reminder #42 set for 2026-07-30 15:00.', completed: true },
             },
         });
 
@@ -286,8 +288,8 @@ describe('core/llm advisor strategy', () => {
         );
     });
 
-    it('reports an accepted phone call with unknown outcome and suppresses a retry', async () => {
-        const call = { id: 'first', name: 'delegate_phone_call', args: { phone: '+391234567890' } };
+    it('reports an uncertain outcome and suppresses a retry using a registered receipt policy', async () => {
+        const call = { id: 'first', name: 'test_external_action', args: { target: 'fixture' } };
         const usage = { inputTokens: 10, outputTokens: 10 };
         const generateLLM = vi
             .fn()
@@ -299,7 +301,15 @@ describe('core/llm advisor strategy', () => {
             generateLLM,
             registeredTools: [{ name: call.name }],
             toolResults: { [call.name]: '[TOOL_RESULT] Call result unknown.' },
-            toolReceipts: { [call.name]: { action: 'phone_call', status: 'result_unknown' } },
+            receiptPolicy: { retryTarget: (args) => String(args.target) },
+            toolReceipts: {
+                [call.name]: {
+                    message:
+                        'The provider accepted the request, but the result is unknown. The action was not retried.',
+                    completed: false,
+                    retryBlocked: true,
+                },
+            },
         });
         const result = await mod.processWithLLM([{ role: 'user', content: 'Call the restaurant.' }], {
             userId: '111',
@@ -308,7 +318,7 @@ describe('core/llm advisor strategy', () => {
 
         expect(mod.executeToolCall).toHaveBeenCalledTimes(1);
         expect(result.text).toBe(
-            'The provider accepted the call request, but the result is unknown. The call was not retried.'
+            'The provider accepted the request, but the result is unknown. The action was not retried.'
         );
     });
 

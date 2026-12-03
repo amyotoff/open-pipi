@@ -72,6 +72,7 @@ function mockCoreContext() {
 }
 
 afterEach(() => {
+    vi.doUnmock('../skills/_registry');
     vi.restoreAllMocks();
     vi.resetModules();
 });
@@ -107,7 +108,7 @@ describe('core/coretoolbox', () => {
             'workspace',
         ]);
         expect(toolbox.primitives.find((entry) => entry.id === 'automations')?.backing_capabilities).toEqual(
-            expect.arrayContaining(['shopping', 'reminders', 'tasks'])
+            expect.arrayContaining(['reminders', 'tasks'])
         );
         expect(toolbox.system_capabilities.find((entry) => entry.id === 'bio')?.backing_capabilities).toEqual([
             'memory',
@@ -191,7 +192,13 @@ describe('core/coretoolbox', () => {
         expect(result).toContain('Standup:weekdays:09:00');
     });
 
-    it('routes shopping actions through the automations primitive', async () => {
+    it('routes a registered legacy operation through the automations primitive', async () => {
+        vi.doMock('../skills/_registry', () => ({
+            getAutomationAlias: () => ({
+                tool: 'shopping_add',
+                args: ({ item, quantity }: { item: string; quantity: string }) => ({ item, quantity }),
+            }),
+        }));
         mockCoreContext();
         const mod = await import('./coretoolbox');
         const shoppingAdd = vi.fn(

@@ -67,14 +67,9 @@ const PRIMITIVE_TEMPLATES: EntryTemplate<CorePrimitiveId>[] = [
     },
     {
         id: 'automations',
-        description: 'Shopping items, reminders, and recurring scheduled tasks for the current space.',
-        capability_names: ['shopping', 'reminders', 'tasks'],
+        description: 'Reminders and recurring scheduled tasks for the current space.',
+        capability_names: ['reminders', 'tasks'],
         tool_names: [
-            'shopping_add',
-            'shopping_list',
-            'shopping_complete',
-            'shopping_complete_all',
-            'shopping_remove',
             'reminder_set',
             'reminder_list',
             'reminder_cancel',
@@ -254,18 +249,13 @@ export const CORE_TOOLBOX_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
     {
         name: 'automations',
-        description: 'Unified shopping, reminder, and recurring-task primitive for practical assistant follow-through.',
+        description: 'Unified reminder and recurring-task primitive for practical assistant follow-through.',
         parameters: {
             type: Type.OBJECT,
             properties: {
                 operation: {
                     type: Type.STRING,
                     enum: [
-                        'add_shopping_item',
-                        'list_shopping_items',
-                        'complete_shopping_item',
-                        'complete_all_shopping_items',
-                        'remove_shopping_item',
                         'set_reminder',
                         'list_reminders',
                         'cancel_reminder',
@@ -276,15 +266,8 @@ export const CORE_TOOLBOX_TOOL_DECLARATIONS: FunctionDeclaration[] = [
                         'run_task',
                         'cancel_task',
                     ],
-                    description:
-                        'Shopping or scheduling action. Use complete_all_shopping_items only when explicitly asked to mark everything bought.',
+                    description: 'Scheduling action.',
                 },
-                item: {
-                    type: Type.STRING,
-                    description: 'Shopping item to add, or its exact name for complete/remove when item_id is omitted.',
-                },
-                quantity: { type: Type.STRING, description: 'Optional shopping quantity or pack size.' },
-                item_id: { type: Type.INTEGER, description: 'Shopping item ID for complete/remove.' },
                 content: { type: Type.STRING, description: 'Reminder content.' },
                 remind_at: { type: Type.STRING, description: 'Optional ISO date/time for the reminder.' },
                 schedule_text: {
@@ -688,42 +671,6 @@ async function handleAutomationsTool(
 ): Promise<string> {
     const operation = String(args?.operation || '').trim();
 
-    if (operation === 'add_shopping_item') {
-        if (!args?.item?.trim()) {
-            return '[TOOL_RESULT] add_shopping_item requires item.';
-        }
-        return routeTool(
-            handlers,
-            'shopping_add',
-            {
-                item: args.item.trim(),
-                ...(args?.quantity?.trim() ? { quantity: args.quantity.trim() } : {}),
-            },
-            context,
-            'Shopping list is not available in this space.'
-        );
-    }
-    if (operation === 'list_shopping_items') {
-        return routeTool(handlers, 'shopping_list', {}, context, 'Shopping list is not available in this space.');
-    }
-    if (operation === 'complete_shopping_item' || operation === 'remove_shopping_item') {
-        return routeTool(
-            handlers,
-            operation === 'complete_shopping_item' ? 'shopping_complete' : 'shopping_remove',
-            { item_id: args.item_id, item: args.item },
-            context,
-            'Shopping list is not available in this space.'
-        );
-    }
-    if (operation === 'complete_all_shopping_items') {
-        return routeTool(
-            handlers,
-            'shopping_complete_all',
-            {},
-            context,
-            'Shopping list is not available in this space.'
-        );
-    }
     if (operation === 'set_reminder') {
         if (!args?.content?.trim()) {
             return '[TOOL_RESULT] set_reminder requires content.';
@@ -860,6 +807,18 @@ async function handleAutomationsTool(
             { task_id: args.task_id.trim() },
             context,
             'Scheduled tasks are not available in this space.'
+        );
+    }
+
+    const { getAutomationAlias } = await import('../skills/_registry');
+    const alias = getAutomationAlias(operation);
+    if (alias) {
+        return routeTool(
+            handlers,
+            alias.tool,
+            alias.args(args),
+            context,
+            'This automation is not available in the current space.'
         );
     }
 

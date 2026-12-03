@@ -571,7 +571,7 @@ export function composeConversationContext(input: ComposeConversationInput): Con
 - Put long plans or evidence into an artifact and send only the takeaway plus the link.
 - For scheduled initiative, investigate actively before deciding. Silence is correct only after a genuine review finds nothing material to report.`
             : '',
-        `\n[ASSISTANT_PACK]\nPack: ${assistantAgent.id}\nPersona: ${assistantAgent.persona_id}\nCapabilities: ${assistantAgent.enabled_capabilities.join(', ')}`,
+        `\n[ASSISTANT_PACK]\nPack: ${assistantAgent.id}\nPersona: ${assistantAgent.persona_id}\nThe tools supplied for this turn are the capabilities currently available.`,
         assistantAgent.skills_doc ? `\n[SKILLS]\n${assistantAgent.skills_doc}` : '',
         groundingContext ? `\n${groundingContext}` : '',
         onboardingBlock,

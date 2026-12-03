@@ -26,7 +26,7 @@
         "release:check": "pnpm verify && pnpm audit --prod --audit-level=moderate",
         "test": "vitest run",
         "test:coverage": "vitest run --coverage",
-        "test:smoke": "vitest run src/skills/features.smoke.test.ts",
+        "test:smoke": "vitest run src/skills/features.smoke.test.ts src/addons/optional-modules.smoke.test.ts",
         "test:watch": "vitest",
         "test:evaluator": "vitest run src/core/evaluator.test.ts",
         "backup:restore": "ts-node src/scripts/restore-runtime-backup.ts",

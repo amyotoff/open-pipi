@@ -223,7 +223,7 @@ describe('a call that goes through', () => {
         });
         expect(result).toContain('The call ended without achieving the goal.');
         expect(reportActionReceipt).toHaveBeenCalledWith(
-            expect.objectContaining({ action: 'phone_call', status: 'ended', goalAchieved: false })
+            expect.objectContaining({ completed: false, evidence: expect.objectContaining({ status: 'ended' }) })
         );
     });
 
