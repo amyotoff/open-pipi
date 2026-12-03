@@ -384,7 +384,14 @@ const skill: SkillManifest = {
                 return `[TOOL_RESULT] Task "${task.title}" is not active. Resume it before running it now.`;
             }
 
-            const { runAssistantTask } = await import('../core/tasks');
+            const { isInitiativeTask, resolveInitiativeTaskSchedule, runAssistantTask } = await import('../core/tasks');
+            if (isInitiativeTask(task)) {
+                const { enabled, channelMode } = resolveInitiativeTaskSchedule(task);
+                if (channelMode !== 'full') {
+                    return `[TOOL_RESULT] Initiative requires full mode. This space is in ${channelMode} mode.`;
+                }
+                if (!enabled) return '[TOOL_RESULT] Initiative is disabled in this space.';
+            }
             await runAssistantTask(args.task_id);
             return `[TOOL_RESULT] Task "${task.title}" ran successfully.`;
         },

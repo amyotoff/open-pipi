@@ -17,6 +17,7 @@ import {
     listRitualsForSpace,
     RITUAL_KEYS,
     RITUAL_WEEKDAYS,
+    RitualChanges,
     RitualKey,
     RitualSummary,
     runRitualForSpace,
@@ -53,10 +54,12 @@ function requireRitualAuthority(
 
 function formatRitualLine(ritual: RitualSummary): string {
     const lastRun = ritual.last_run_at ? `; last run ${ritual.last_run_at.substring(0, 16).replace('T', ' ')}` : '';
+    const schedule = ritual.initiative_schedule || describeRitualSchedule(ritual.schedule_value, ritual.frequency);
 
     return `- ${ritual.key}
   ${ritual.title}
-  ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)}; status: ${ritual.status}${lastRun}`;
+  ${schedule}
+  Status: ${ritual.status}${lastRun}`;
 }
 
 const skill: SkillManifest = {
@@ -75,12 +78,14 @@ const skill: SkillManifest = {
     tools: [
         {
             name: 'ritual_list',
-            description: 'List the available day/week rituals for the current space and their schedules.',
+            description:
+                'List the rituals for this space, including when and why initiative is scheduled to wake next.',
             parameters: { type: Type.OBJECT, properties: {} },
         },
         {
             name: 'ritual_configure',
-            description: 'Configure a ritual by key using a simple local time and optional weekday for weekly rituals.',
+            description:
+                'Configure a ritual in this space. Use initiative for the ordinary schedule of independent reviews, a single temporary rhythm, or a return to the ordinary rhythm. Exact reminders have their own tools.',
             parameters: {
                 type: Type.OBJECT,
                 properties: {
@@ -101,6 +106,52 @@ const skill: SkillManifest = {
                         type: Type.STRING,
                         enum: [...RITUAL_WEEKDAYS],
                         description: 'Optional weekday override for weekly rituals.',
+                    },
+                    base_times_local: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description:
+                            'Initiative only. Ordinary review times in HH:MM. For a request like twice daily without explicit times, choose practical daytime hours and name them in the reply.',
+                    },
+                    base_weekdays: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING, enum: [...RITUAL_WEEKDAYS] },
+                        description:
+                            'Initiative only. Ordinary review days. Omit to keep the current days. Pass all seven for every day.',
+                    },
+                    override: {
+                        type: Type.OBJECT,
+                        description:
+                            'Initiative only. Replace the single temporary rhythm, effective now through a local date inclusive. Ask if the end date is materially ambiguous.',
+                        properties: {
+                            until_date: {
+                                type: Type.STRING,
+                                description: 'Last local date, YYYY-MM-DD, inclusive.',
+                            },
+                            times_local: {
+                                type: Type.ARRAY,
+                                items: { type: Type.STRING },
+                                description: 'Explicit review times in HH:MM, as an alternative to an hourly window.',
+                            },
+                            hourly_start_local: {
+                                type: Type.STRING,
+                                description: 'First review in an hourly window, HH:MM local.',
+                            },
+                            hourly_end_local: {
+                                type: Type.STRING,
+                                description: 'Last review in the hourly window, HH:MM local, inclusive.',
+                            },
+                            weekdays: {
+                                type: Type.ARRAY,
+                                items: { type: Type.STRING, enum: [...RITUAL_WEEKDAYS] },
+                                description: 'Optional weekdays for the temporary rhythm. Defaults to all seven days.',
+                            },
+                        },
+                        required: ['until_date'],
+                    },
+                    clear_override: {
+                        type: Type.BOOLEAN,
+                        description: 'Initiative only. End the temporary rhythm now and return to the ordinary rhythm.',
                     },
                 },
                 required: ['ritual_key'],
@@ -135,26 +186,28 @@ const skill: SkillManifest = {
             return `[TOOL_RESULT] Rituals for ${access.spaceId}:\n${rituals.map(formatRitualLine).join('\n')}`;
         },
 
-        async ritual_configure(
-            args: {
-                ritual_key: RitualKey;
-                enabled?: boolean;
-                time_local?: string;
-                weekday?: (typeof RITUAL_WEEKDAYS)[number];
-            },
-            context?: ExecutionContext
-        ) {
+        async ritual_configure(args: RitualChanges & { ritual_key: RitualKey }, context?: ExecutionContext) {
             const access = requireRitualAuthority(context);
             if (!access.ok) return access.message;
 
             try {
-                const ritual = configureRitualForSpace(access.spaceId, args.ritual_key, {
-                    enabled: args.enabled,
-                    time_local: args.time_local,
-                    weekday: args.weekday,
+                const { ritual_key, base_times_local, base_weekdays, override, ...changes } = args;
+                // The tool executor supplies an empty array for each omitted array field.
+                const ritual = configureRitualForSpace(access.spaceId, ritual_key, {
+                    ...changes,
+                    base_times_local: base_times_local?.length ? base_times_local : undefined,
+                    base_weekdays: base_weekdays?.length ? base_weekdays : undefined,
+                    override: override && {
+                        ...override,
+                        times_local: override.times_local?.length ? override.times_local : undefined,
+                        weekdays: override.weekdays?.length ? override.weekdays : undefined,
+                    },
                 });
+                const schedule =
+                    ritual.initiative_schedule ||
+                    `Schedule: ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)}`;
                 return `[TOOL_RESULT] Ritual "${ritual.title}" updated.
-Schedule: ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)}
+${schedule}
 Status: ${ritual.status}`;
             } catch (error: any) {
                 return `[TOOL_RESULT] ${error.message}`;

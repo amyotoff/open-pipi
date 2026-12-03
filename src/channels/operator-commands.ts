@@ -141,9 +141,18 @@ function listExternalTelegramSpaces(): Space[] {
         });
 }
 
-function attachExternalGroup(spaceId: string, mode: ExternalGroupMode): string {
+async function updateChannelBehavior(
+    spaceId: string,
+    patch: Record<string, unknown> & { channel_mode: SpaceChannelMode }
+): Promise<void> {
+    updateSpacePolicy(spaceId, patch);
+    const { rescheduleInitiativeForSpace } = await import('../core/tasks');
+    rescheduleInitiativeForSpace(spaceId);
+}
+
+async function attachExternalGroup(spaceId: string, mode: ExternalGroupMode): Promise<string> {
     const watchOnly = mode === 'watch';
-    updateSpacePolicy(spaceId, {
+    await updateChannelBehavior(spaceId, {
         channel_mode: watchOnly ? 'inbox' : 'full',
         external_group_enabled: true,
         external_group_mode: watchOnly ? 'mention_only' : mode,
@@ -258,7 +267,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
             return '[TOOL_RESULT] Usage: /channel mode <off|notify_only|inbox|full>';
         }
 
-        updateSpacePolicy(spaceId, { channel_mode: nextMode });
+        await updateChannelBehavior(spaceId, { channel_mode: nextMode });
         return `[TOOL_RESULT] Channel mode for ${spaceId} is now "${nextMode}". ${channelModeDescription(nextMode)}`;
     }
 
@@ -276,7 +285,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
     }
 
     if (subcommand === 'detach') {
-        updateSpacePolicy(spaceId, {
+        await updateChannelBehavior(spaceId, {
             channel_mode: 'inbox',
             external_group_enabled: false,
             external_group_detached_at: new Date().toISOString(),
@@ -291,7 +300,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
         }
 
         if (nextExternalMode === 'watch') {
-            updateSpacePolicy(spaceId, {
+            await updateChannelBehavior(spaceId, {
                 channel_mode: 'inbox',
                 external_group_enabled: true,
                 external_group_mode: 'mention_only',
@@ -300,7 +309,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
             return `[TOOL_RESULT] External group mode for ${spaceId} is now "watch". ${externalGroupModeDescription('watch')}`;
         }
 
-        updateSpacePolicy(spaceId, {
+        await updateChannelBehavior(spaceId, {
             channel_mode: 'full',
             external_group_mode: nextExternalMode,
             external_group_watch_only: false,
@@ -309,7 +318,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
     }
 
     if (subcommand === 'watch') {
-        updateSpacePolicy(spaceId, {
+        await updateChannelBehavior(spaceId, {
             channel_mode: 'inbox',
             external_group_enabled: true,
             external_group_mode: 'mention_only',
@@ -320,7 +329,7 @@ Behavior: ${channelModeDescription(settings.channel_mode)}`;
 
     if (subcommand === 'auto' || subcommand === 'mention_only') {
         const nextExternalMode = subcommand as ExternalGroupMode;
-        updateSpacePolicy(spaceId, {
+        await updateChannelBehavior(spaceId, {
             channel_mode: 'full',
             external_group_enabled: true,
             external_group_mode: nextExternalMode,

@@ -32,7 +32,7 @@
     "history": "Use when exact prior wording matters or when memory is not certain enough.",
     "brain": "Use notebook notes for working observations and wiki pages for curated knowledge.",
     "journal": "Use when continuity across days matters more than raw transcripts or long recollections.",
-    "rituals": "Use when the user wants a simple recurring day/week ritual instead of a raw cron task.",
+    "rituals": "Use when the user wants a recurring ritual or asks to view or change the ordinary or temporary rhythm of independent reviews in this space.",
     "tasks": "Use for recurring scheduled behaviors, not one-off errands.",
     "workspace": "Use only when the task depends on local files in the attached workspace.",
     "html_artifacts": "Use for long plans, research, complex summaries, and work breakdowns that are better as a shareable HTML page than a long chat message.",

@@ -1,21 +1,35 @@
-import { getSpace, getTask, Task, upsertTask } from '../db';
-import { getSeededTasksForPack, SeededTaskTemplate } from './assistant-pack';
+import { getDb, getTask, Task, updateSpacePolicy, upsertTask } from '../db';
+import { materializeAgentForSpace } from './agent-kernel';
+import { SeededTaskTemplate } from './assistant-pack';
+import {
+    activeInitiativeOverride,
+    configureInitiativeRhythm,
+    describeInitiativeRule,
+    INITIATIVE_TEMPLATE_ID,
+    InitiativeRhythmChanges,
+    nextInitiativeSlot,
+    RITUAL_WEEKDAYS,
+    RitualWeekday,
+} from './initiative-rhythm';
 import { resolveSpacePolicy } from './policy';
+import { formatDateTimeForSpace } from './space-preferences';
 import {
     buildSeededTaskId,
     ensureDefaultAssistantTasksForSpace,
     parseStoredTaskConfig,
     registerScheduledTasks,
+    rescheduleInitiativeForSpace,
+    resolveInitiativeTaskSchedule,
     runAssistantTask,
     StoredTaskConfig,
 } from './tasks';
 import { appendTimelineEvent } from './timeline';
 
-export const RITUAL_KEYS = ['morning', 'evening', 'weekly'] as const;
+export { RITUAL_WEEKDAYS, RitualWeekday };
+export const RITUAL_KEYS = ['morning', 'evening', 'weekly', 'initiative'] as const;
 export type RitualKey = (typeof RITUAL_KEYS)[number];
 
-export const RITUAL_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
-export type RitualWeekday = (typeof RITUAL_WEEKDAYS)[number];
+export type RitualChanges = InitiativeRhythmChanges & { time_local?: string; weekday?: RitualWeekday };
 
 export type RitualSummary = {
     key: RitualKey;
@@ -27,6 +41,7 @@ export type RitualSummary = {
     status: string;
     schedule_value: string;
     last_run_at: string | null;
+    initiative_schedule?: string;
 };
 
 type ResolvedRitual = {
@@ -111,9 +126,7 @@ function ritualTemplatesForSpace(spaceId: string): Array<
         ritual_frequency: 'daily' | 'weekly';
     }
 > {
-    const packId = getSpace(spaceId)?.assistant_pack_id || 'jeeves';
-
-    return getSeededTasksForPack(packId).filter(
+    return materializeAgentForSpace(spaceId).seeded_tasks.filter(
         (
             template
         ): template is SeededTaskTemplate & {
@@ -121,6 +134,57 @@ function ritualTemplatesForSpace(spaceId: string): Array<
             ritual_frequency: 'daily' | 'weekly';
         } => Boolean(template.ritual_key && template.ritual_frequency)
     );
+}
+
+function getInitiativeTask(spaceId: string): Task | undefined {
+    const available = materializeAgentForSpace(spaceId).seeded_tasks.some(
+        (template) => template.template_id === INITIATIVE_TEMPLATE_ID
+    );
+    if (available) return getTask(buildSeededTaskId(spaceId, INITIATIVE_TEMPLATE_ID));
+}
+
+function initiativeSummary(task: Task, now = new Date()): RitualSummary {
+    const schedule = resolveInitiativeTaskSchedule(task);
+    const { rhythm, legacy, timeZone, ordinaryTimeZone, enabled, channelMode } = schedule;
+    const base = rhythm.base || legacy;
+    const override = activeInitiativeOverride(rhythm, timeZone, now);
+    const next = enabled ? nextInitiativeSlot(schedule, now) : undefined;
+    const ordinary =
+        enabled && override && next?.kind === 'override' ? nextInitiativeSlot(schedule, now, true) : undefined;
+    const temporary = override
+        ? `Temporary rhythm: ${describeInitiativeRule(override)} (${timeZone}) through ${override.until_date} (inclusive).`
+        : '';
+    const nextDescription = next
+        ? `Next review: ${formatDateTimeForSpace(next.at, { timeZone: next.schedule.timeZone, includeTimeZone: true })} under the ${next.kind === 'override' ? 'temporary' : 'ordinary'} rhythm.`
+        : enabled
+          ? 'Next review follows the legacy cron expression.'
+          : channelMode !== 'full'
+            ? `Next review: none in ${channelMode} mode. Initiative requires full mode.`
+            : 'Next review: none while initiative or the space is disabled.';
+    return {
+        key: 'initiative',
+        title: task.title,
+        description: 'Periodic reviews of this space for useful work or material updates.',
+        frequency: 'weekly',
+        template_id: INITIATIVE_TEMPLATE_ID,
+        task_id: task.id,
+        status: task.status === 'active' && !enabled ? 'unavailable' : task.status,
+        schedule_value: task.schedule_value,
+        last_run_at: task.last_run_at,
+        initiative_schedule: [
+            `Ordinary rhythm: ${base ? describeInitiativeRule(base) : task.schedule_value} (${ordinaryTimeZone}).`,
+            ordinaryTimeZone !== timeZone
+                ? `The inherited schedule keeps its existing timezone. Setting ordinary hours or days will use ${timeZone}.`
+                : '',
+            temporary,
+            nextDescription,
+            ordinary
+                ? `First review back on the ordinary rhythm: ${formatDateTimeForSpace(ordinary.at, { timeZone: ordinary.schedule.timeZone, includeTimeZone: true })}.`
+                : '',
+        ]
+            .filter(Boolean)
+            .join('\n'),
+    };
 }
 
 function resolveRitual(spaceId: string, ritualKey: RitualKey): ResolvedRitual | null {
@@ -142,8 +206,8 @@ export function listRitualsForSpace(spaceId: string): RitualSummary[] {
 
     ensureDefaultAssistantTasksForSpace(spaceId);
 
-    return ritualTemplatesForSpace(spaceId)
-        .map((template) => {
+    const rituals = ritualTemplatesForSpace(spaceId)
+        .map<RitualSummary | null>((template) => {
             const task = getTask(buildSeededTaskId(spaceId, template.template_id));
             if (!task) return null;
 
@@ -160,6 +224,9 @@ export function listRitualsForSpace(spaceId: string): RitualSummary[] {
             } satisfies RitualSummary;
         })
         .filter((item): item is RitualSummary => Boolean(item));
+    const initiative = getInitiativeTask(spaceId);
+    if (initiative) rituals.push(initiativeSummary(initiative));
+    return rituals;
 }
 
 export function describeRitualSchedule(scheduleValue: string, frequency: 'daily' | 'weekly'): string {
@@ -185,11 +252,48 @@ export function describeRitualSchedule(scheduleValue: string, frequency: 'daily'
     return weekday ? `weekly on ${weekday} at ${time}` : `weekly (${scheduleValue})`;
 }
 
-export function configureRitualForSpace(
-    spaceId: string,
-    ritualKey: RitualKey,
-    args: { enabled?: boolean; time_local?: string; weekday?: RitualWeekday }
-): RitualSummary {
+export function configureRitualForSpace(spaceId: string, ritualKey: RitualKey, args: RitualChanges): RitualSummary {
+    if (!resolveSpacePolicy(spaceId).tasks) {
+        throw new Error('Rituals are disabled because scheduled tasks are off in this space.');
+    }
+
+    if (ritualKey === 'initiative') {
+        ensureDefaultAssistantTasksForSpace(spaceId);
+        const task = getInitiativeTask(spaceId);
+        if (!task) throw new Error('Initiative is not available in this space.');
+        const { rhythm, legacy, timeZone } = resolveInitiativeTaskSchedule(task);
+        const now = new Date();
+        const next = configureInitiativeRhythm(
+            rhythm,
+            legacy,
+            {
+                ...args,
+                base_times_local: args.base_times_local ?? (args.time_local ? [args.time_local] : undefined),
+                base_weekdays: args.base_weekdays ?? (args.weekday ? [args.weekday] : undefined),
+            },
+            timeZone,
+            now
+        );
+        const status = typeof args.enabled === 'boolean' ? (args.enabled ? 'active' : 'paused') : task.status;
+        getDb().transaction(() => {
+            updateSpacePolicy(spaceId, { initiative_rhythm: next });
+            if (task.status !== status) upsertTask({ ...task, status });
+            appendTimelineEvent({
+                spaceId,
+                type: 'ritual.updated',
+                refType: 'task',
+                refId: task.id,
+                summary: `Updated ritual "${task.title}".`,
+                details: { ritual_key: ritualKey, status, rhythm: next },
+            });
+        })();
+        rescheduleInitiativeForSpace(spaceId);
+        return initiativeSummary({ ...task, status }, now);
+    }
+
+    if (args.base_times_local || args.base_weekdays || args.override || args.clear_override) {
+        throw new Error('Weekly times and temporary rhythms are only available for the initiative ritual.');
+    }
     const resolved = resolveRitual(spaceId, ritualKey);
     if (!resolved) {
         throw new Error(`Ritual "${ritualKey}" is not available in this space.`);
@@ -287,6 +391,17 @@ export function configureRitualForSpace(
 }
 
 export async function runRitualForSpace(spaceId: string, ritualKey: RitualKey): Promise<RitualSummary> {
+    if (ritualKey === 'initiative') {
+        ensureDefaultAssistantTasksForSpace(spaceId);
+        const task = getInitiativeTask(spaceId);
+        if (!task) throw new Error('Initiative is not available in this space.');
+        const { enabled, channelMode } = resolveInitiativeTaskSchedule(task);
+        if (channelMode !== 'full')
+            throw new Error(`Initiative requires full mode. This space is in ${channelMode} mode.`);
+        if (!enabled) throw new Error('Initiative is disabled in this space.');
+        await runAssistantTask(task.id);
+        return initiativeSummary(getTask(task.id) || task);
+    }
     const resolved = resolveRitual(spaceId, ritualKey);
     if (!resolved) {
         throw new Error(`Ritual "${ritualKey}" is not available in this space.`);

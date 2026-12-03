@@ -13,6 +13,7 @@ import { getGroundingPack, getGroundingPackIds } from '../core/grounding-loader'
 import { getGroundingSnapshot } from '../core/grounding-context';
 import type { GroundingOverrideKind } from '../core/grounding-types';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
+import { resolveSpacePreferences } from '../core/space-preferences';
 
 type ExecutionContext = Partial<RuntimeExecutionContext>;
 
@@ -162,7 +163,12 @@ ${overrideLines}`;
                 return `[TOOL_RESULT] Unknown grounding pack "${groundingPackId}". Use grounding_list_packs first.`;
             }
 
+            const previousZone = resolveSpacePreferences(access.spaceId).timeZone;
             updateSpaceGroundingPack(access.spaceId, groundingPackId);
+            if (previousZone !== resolveSpacePreferences(access.spaceId).timeZone) {
+                const { rescheduleInitiativeForSpace } = await import('../core/tasks');
+                rescheduleInitiativeForSpace(access.spaceId);
+            }
             const pack = getGroundingPack(groundingPackId);
             return `[TOOL_RESULT] Space ${access.spaceId} now uses grounding pack "${pack.id}" (${pack.title}).`;
         },

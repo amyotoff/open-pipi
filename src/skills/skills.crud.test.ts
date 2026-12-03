@@ -1228,6 +1228,12 @@ describe('CRUD skills', () => {
         const context = { chatId: 'chat-1', userId: '111' };
 
         expect(await skill.handlers.ritual_list({}, context)).toContain('morning');
+        const initiativeChange = { ritual_key: 'initiative', base_times_local: ['09:00', '17:00'] };
+        expect(await skill.handlers.ritual_configure(initiativeChange, { ...context, userId: '222' })).toContain(
+            'do not have permission'
+        );
+        expect((await skill.handlers.ritual_list({}, context)) as string).not.toContain('09:00, 17:00');
+        expect(await skill.handlers.ritual_configure(initiativeChange, context)).toContain('09:00, 17:00');
         expect(
             await skill.handlers.ritual_configure(
                 {
