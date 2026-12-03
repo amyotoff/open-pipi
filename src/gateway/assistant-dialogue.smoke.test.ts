@@ -84,6 +84,30 @@ afterEach(() => {
 });
 
 describe('Telegram assistant dialogue replay', () => {
+    it.each([1, 2, 12])('replays a quiet day with %i scheduled reviews', async (slots) => {
+        const tasks = await import('../core/tasks');
+        db.ensureTelegramSpace('101', 'private', 'Test');
+        tasks.ensureDefaultAssistantTasks('101');
+        const taskId = tasks.buildSeededTaskId('telegram:101', 'daily_initiative');
+        model.mockResolvedValue(response('[NO_SEND]'));
+        for (let i = 0; i < slots; i++) {
+            const slot = new Date(friday + 'T09:00:00Z');
+            slot.setUTCHours(9 + i);
+            vi.setSystemTime(slot);
+            await tasks.runAssistantTask(taskId, slot);
+        }
+        const results = db.getTaskRuns(taskId);
+        const requests = model.mock.calls.length;
+        const notifications = queued('telegram:101').length;
+        console.info(
+            '[quiet-day]',
+            JSON.stringify({ slots, requests, notifications, outcomes: results.map((row) => row.result) })
+        );
+        expect(results).toHaveLength(slots);
+        expect(notifications).toBe(0);
+        expect(requests).toBe(0);
+    });
+
     it('delivers the explicit estimate reminder in its own chat while an initiative review stays quiet', async () => {
         const at = friday + 'T14:00:00Z';
         decision('automations', { operation: 'set_reminder', content: 'Проверить смету', remind_at: at }, 'Записал.');
@@ -105,6 +129,79 @@ describe('Telegram assistant dialogue replay', () => {
         await checkReminders();
         expect(queued('telegram:101').slice(beforeDue.length)).toEqual([expect.stringContaining('Проверить смету')]);
         expect(queued('telegram:202')).toEqual([]);
+    });
+
+    it('uses a temporary rhythm set in chat, explains the timer, and restores the base after restart', async () => {
+        vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+        vi.setSystemTime(new Date(friday + 'T08:59:00Z'));
+        // Chat setup and the timer use the same virtual clock. The other chat
+        // gets a separate schedule and never receives this review.
+        const work = 'telegram:101';
+        const family = 'telegram:202';
+        decision('ritual_configure', { ritual_key: 'initiative', base_times_local: ['11:00'] }, 'Загляну в 11.');
+        await say(202, 'Заглядывай в 11 утра по будням.');
+        decision(
+            'ritual_configure',
+            { ritual_key: 'initiative', base_times_local: ['09:00', '17:00'] },
+            'Загляну в 9 и в 17.'
+        );
+        await say(101, 'Заглядывай в девять утра и пять вечера.');
+        expect(model.mock.calls.at(-1)![0].messages.at(-1)!.content).toMatch(/09:00.*17:00/);
+        decision(
+            'ritual_configure',
+            {
+                ritual_key: 'initiative',
+                override: { until_date: friday, hourly_start_local: '09:00', hourly_end_local: '20:00' },
+            },
+            'До конца пятницы буду проверять каждый час, с 9 до 20.'
+        );
+        await say(101, 'До пятницы включительно проверяй каждый час с 9 до 20.');
+        const readback = model.mock.calls.at(-1)![0].messages.at(-1)!.content;
+        expect(readback).toContain(friday);
+        expect(readback).toMatch(/09:00.*10:00.*20:00/);
+        const familyBefore = queued(family);
+        db.storeMessage({
+            id: 'estimate',
+            space_id: work,
+            chat_jid: '101',
+            sender_id: '101',
+            content: 'Смета 1300 EUR, согласованный лимит 1000 EUR.',
+            timestamp: new Date().toISOString(),
+            is_bot: 0,
+        });
+        const beforeWake = model.mock.calls.length;
+        model.mockResolvedValueOnce(response('Смета выше согласованного лимита на 300 EUR.'));
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(model).toHaveBeenCalledTimes(beforeWake + 1);
+        expect(queued(work).at(-1)).toContain('300 EUR');
+        expect(queued(family)).toEqual(familyBefore);
+        model.mockResolvedValueOnce(response('Сработало временное почасовое расписание. В смете появился перерасход.'));
+        await say(101, 'Почему ты сейчас написал?');
+        const evidence = model.mock.calls.at(-1)![0].messages.find((message) => message.role === 'system')!.content;
+        expect(evidence).toContain('message:estimate');
+        expect(evidence).toContain('300 EUR');
+        expect(evidence).toContain(friday);
+        expect(evidence).toMatch(/temporary|override/i);
+
+        vi.clearAllTimers();
+        db.closeDatabase();
+        vi.resetModules();
+        vi.setSystemTime(new Date('2026-12-07T08:00:00Z'));
+        db = await import('../db');
+        db.initDatabase();
+        const tasks = await import('../core/tasks');
+        tasks.registerScheduledTasks();
+        for (const [chat, expected] of [
+            [101, /09:00.*17:00/],
+            [202, /11:00/],
+        ] as const) {
+            decision('ritual_list', {}, 'Проверил обычное расписание.');
+            await say(chat, 'Когда в следующий раз заглянешь?');
+            const rules = model.mock.calls.at(-1)![0].messages.at(-1)!.content;
+            expect(rules).toMatch(expected);
+            expect(rules).not.toContain('Temporary rhythm:');
+        }
+        vi.clearAllTimers();
     });
 
     it('reads the conversation around a search hit only in the current chat', async () => {
@@ -162,6 +259,17 @@ describe('Telegram assistant dialogue replay', () => {
         const family = db.listGroundingOverrides('telegram:202');
         expect(office.map((item) => item.content)).toEqual([short]);
         expect(family.map((item) => item.content)).toEqual([long]);
+
+        for (const [owner, applies, foreign] of [
+            [101, short, long],
+            [202, long, short],
+        ] as const) {
+            model.mockResolvedValueOnce(response('Прогноз готов.'));
+            await say(owner, 'Расскажи, как идёт работа.');
+            const prompt = model.mock.calls.at(-1)![0].messages.find((message) => message.role === 'system')!.content;
+            expect(prompt).toContain(applies);
+            expect(prompt).not.toContain(foreign);
+        }
 
         decision('grounding_list_overrides', {}, short);
         await say(101, 'Что я просил делать иначе?');
