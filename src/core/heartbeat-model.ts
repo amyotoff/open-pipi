@@ -1,69 +1,28 @@
 import { getSpace } from '../db';
-import { LLM_KEY_ENV, resolveLlmConfig } from './llm-config';
-import { LLMProvider } from './llm-types';
+import { LLM_KEY_ENV } from './llm-config';
+import {
+    HEARTBEAT_PRESETS,
+    parseHeartbeatRoute,
+    resolveGlobalHeartbeatRoute,
+    type HeartbeatProtocol,
+    type HeartbeatRoute,
+} from './heartbeat-route';
 import { parseSpacePolicyRecord } from './space-preferences';
 
-export const HEARTBEAT_PRESETS = {
-    'bison-31b': 'baseten/bison-1',
-    'liquid-d1.3-ultra': 'liquid/d1.3-ultra',
-} as const;
-
-export type HeartbeatProtocol = 'decisions' | 'chat';
-type HeartbeatRoute = { provider: LLMProvider; model: string; protocol: HeartbeatProtocol };
+export { HEARTBEAT_PRESETS, type HeartbeatProtocol } from './heartbeat-route';
 export type HeartbeatModel = HeartbeatRoute & { source: 'space' | 'global' | 'tools' };
 
 export type HeartbeatModelChanges = {
     heartbeat_preset?: keyof typeof HEARTBEAT_PRESETS;
-    heartbeat_model?: { provider: LLMProvider; model: string; protocol?: HeartbeatProtocol };
+    heartbeat_model?: Omit<HeartbeatRoute, 'protocol'> & { protocol?: HeartbeatProtocol };
     clear_heartbeat_model?: boolean;
 };
-
-function parseHeartbeatRoute(value: unknown): HeartbeatRoute {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        throw new Error('Provide a heartbeat provider and a model ID.');
-    }
-
-    const { provider, model, protocol } = value as Record<string, unknown>;
-    if (typeof provider !== 'string' || !Object.hasOwn(LLM_KEY_ENV, provider)) {
-        throw new Error('Heartbeat provider must be openrouter, openai, anthropic, or gemini.');
-    }
-    const id = typeof model === 'string' ? model.trim() : '';
-    const format = provider === 'openrouter' ? /^~?[\w.-]+\/[\w.:-]+$/ : /^[\w.:-]+$/;
-    if (!id || id.length > 200 || !format.test(id) || id.startsWith('openrouter/')) {
-        throw new Error('Use a specific model ID from the heartbeat provider catalog.');
-    }
-
-    const nativeDecisions = Object.values(HEARTBEAT_PRESETS).some((preset) => preset === id);
-    if (protocol !== undefined && protocol !== 'decisions' && protocol !== 'chat') {
-        throw new Error('Heartbeat protocol must be decisions or chat.');
-    }
-    if (nativeDecisions && protocol === 'chat') {
-        throw new Error('This heartbeat model requires the Decisions protocol.');
-    }
-    const selected = protocol ?? (nativeDecisions ? 'decisions' : 'chat');
-    if (selected === 'decisions' && provider !== 'openrouter') {
-        throw new Error('The heartbeat Decisions protocol requires OpenRouter.');
-    }
-
-    return { provider: provider as LLMProvider, model: id, protocol: selected };
-}
 
 function readHeartbeatModel(spaceId: string | undefined, env: NodeJS.ProcessEnv): HeartbeatModel {
     const saved = spaceId ? parseSpacePolicyRecord(getSpace(spaceId)?.policy_json).heartbeat_model : undefined;
     if (saved != null) return { ...parseHeartbeatRoute(saved), source: 'space' };
 
-    const provider = env.LLM_HEARTBEAT_PROVIDER?.trim().toLowerCase();
-    const model = env.LLM_HEARTBEAT_MODEL?.trim();
-    const protocol = env.LLM_HEARTBEAT_PROTOCOL?.trim().toLowerCase() || undefined;
-    if (provider || model || protocol) {
-        if (!provider || !model) {
-            throw new Error('Set both LLM_HEARTBEAT_PROVIDER and LLM_HEARTBEAT_MODEL.');
-        }
-        return { ...parseHeartbeatRoute({ provider, model, protocol }), source: 'global' };
-    }
-
-    const { toolsProvider, toolsModel } = resolveLlmConfig(env);
-    return { ...parseHeartbeatRoute({ provider: toolsProvider, model: toolsModel }), source: 'tools' };
+    return resolveGlobalHeartbeatRoute(env);
 }
 
 function requireHeartbeatKey(route: HeartbeatRoute, env: NodeJS.ProcessEnv): void {

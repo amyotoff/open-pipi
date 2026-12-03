@@ -226,6 +226,39 @@ describe('setup runtime lifecycle', () => {
         ).toEqual(expect.arrayContaining(['LLM_EXECUTOR_MODEL', 'LLM_ADVISOR_MODEL']));
     });
 
+    it('detects an exported heartbeat route, including the credential used only by heartbeat', () => {
+        const route = {
+            LLM_HEARTBEAT_PROVIDER: 'anthropic',
+            LLM_HEARTBEAT_MODEL: 'claude-haiku-4-5',
+            LLM_HEARTBEAT_PROTOCOL: 'chat',
+        };
+        expect(backgroundConfigurationMismatches({ ...route, ANTHROPIC_API_KEY: 'example-key' }, {})).toEqual([
+            'ANTHROPIC_API_KEY',
+            'LLM_HEARTBEAT_MODEL',
+            'LLM_HEARTBEAT_PROVIDER',
+        ]);
+        expect(backgroundConfigurationMismatches({ ...route, ANTHROPIC_API_KEY: 'example-key' }, route)).toEqual([
+            'ANTHROPIC_API_KEY',
+        ]);
+    });
+
+    it('compares the effective heartbeat protocol and treats equivalent inheritance as the same route', () => {
+        const inherited = { LLM_TOOLS_PROVIDER: 'openrouter', LLM_TOOLS_MODEL: 'liquid/lfm-2.5-24b-a2b' };
+        const explicit = {
+            ...inherited,
+            LLM_HEARTBEAT_PROVIDER: inherited.LLM_TOOLS_PROVIDER,
+            LLM_HEARTBEAT_MODEL: inherited.LLM_TOOLS_MODEL,
+        };
+        expect(backgroundConfigurationMismatches(explicit, inherited)).toEqual([]);
+        const custom = { ...explicit, LLM_HEARTBEAT_MODEL: 'baseten/groundhog-1' };
+        expect(backgroundConfigurationMismatches({ ...custom, LLM_HEARTBEAT_PROTOCOL: 'decisions' }, custom)).toEqual([
+            'LLM_HEARTBEAT_PROTOCOL',
+        ]);
+        expect(
+            backgroundConfigurationMismatches(custom, { ...inherited, LLM_HEARTBEAT_MODEL: 'baseten/groundhog-1' })
+        ).toEqual(['LLM_HEARTBEAT_MODEL']);
+    });
+
     it('escapes service arguments as data and rejects unsupported background platforms', async () => {
         const plist = renderLaunchAgent(['/a&b/node', '/tmp/<entry>'], '/work/"quoted"');
         expect(plist).toContain('/a&amp;b/node');

@@ -34,6 +34,7 @@ function fakeService(overrides: Partial<SetupService> = {}): SetupService {
     return {
         status: vi.fn(async () => current),
         setMetadata: vi.fn(async () => current),
+        setModels: vi.fn(async () => current),
         beginOpenRouterOAuth: vi.fn(async () => ({ authorizationUrl: 'https://openrouter.ai/auth?safe=1' })),
         completeOpenRouterOAuth: vi.fn(async () => current),
         setManualOpenRouterKey: vi.fn(async () => current),
@@ -112,6 +113,24 @@ describe('local setup HTTP server', () => {
         });
         expect(wrongCsrf.status).toBe(403);
         expect(setKey).not.toHaveBeenCalled();
+    });
+
+    it('accepts model selections only through the authenticated, CSRF-protected setup session', async () => {
+        const service = fakeService();
+        const server = await startSetupServer({ service, renderSetupPage: ({ csrfToken }) => csrfToken });
+        running.push(server);
+        const { cookie, csrf } = await authenticated(server);
+        const selection = { heartbeat: { selection: 'bison-31b' } };
+        const post = (token: string) =>
+            fetch(`${server.origin}/api/models`, {
+                method: 'POST',
+                headers: { cookie, origin: server.origin, 'content-type': 'application/json', 'x-pipi-csrf': token },
+                body: JSON.stringify(selection),
+            });
+        expect((await post('invalid')).status).toBe(403);
+        expect(service.setModels).not.toHaveBeenCalled();
+        expect((await post(csrf)).status).toBe(200);
+        expect(service.setModels).toHaveBeenCalledExactlyOnceWith(selection);
     });
 
     it('passes a private key to the service without echoing it in JSON', async () => {

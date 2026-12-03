@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
     SetupConfigError,
+    HEARTBEAT_SETTING_KEYS,
     getSetupConfigPaths,
     loadOperatorEnvironment,
     readSetupConfig,
@@ -107,6 +108,65 @@ describe('setup config store', () => {
             LLM_TOOLS_PROVIDER: 'openrouter',
             TZ: 'Europe/Rome',
         });
+    });
+
+    it('stores a normalized heartbeat route and clears its saved keys without overriding operator settings', () => {
+        const dataDir = temporaryDirectory();
+        const settings = updateSetupConfig(dataDir, {
+            settings: {
+                LLM_HEARTBEAT_PROVIDER: ' OpenRouter ',
+                LLM_HEARTBEAT_MODEL: ' baseten/bison-1 ',
+                LLM_HEARTBEAT_PROTOCOL: ' Decisions ',
+                LLM_TOOLS_PROVIDER: 'gemini',
+            },
+        }).settings;
+        expect(settings).toMatchObject({
+            LLM_HEARTBEAT_PROVIDER: 'openrouter',
+            LLM_HEARTBEAT_MODEL: 'baseten/bison-1',
+            LLM_HEARTBEAT_PROTOCOL: 'decisions',
+        });
+        const patch = { unsetSettings: [...HEARTBEAT_SETTING_KEYS] };
+        expect(() => updateSetupConfig(dataDir, patch)).toThrowError(
+            expect.objectContaining({ code: 'already_configured' })
+        );
+        expect(updateSetupConfig(dataDir, patch, { overwrite: true }).settings).toEqual({
+            LLM_TOOLS_PROVIDER: 'gemini',
+        });
+        expect(readSetupConfig(dataDir).settings).toEqual({ LLM_TOOLS_PROVIDER: 'gemini' });
+        const operator = { LLM_HEARTBEAT_PROVIDER: 'openrouter', LLM_HEARTBEAT_MODEL: 'liquid/d1.3-ultra' };
+        expect(resolveSetupEnvironment(operator, { dataDir })).toEqual({ ...operator, LLM_TOOLS_PROVIDER: 'gemini' });
+    });
+
+    it('rejects invalid heartbeat combinations before changing saved settings', () => {
+        const dataDir = temporaryDirectory();
+        const valid = { LLM_HEARTBEAT_PROVIDER: 'openrouter', LLM_HEARTBEAT_MODEL: 'baseten/bison-1' };
+        expect(() => updateSetupConfig(dataDir, { settings: { LLM_HEARTBEAT_MODEL: 'baseten/bison-1' } })).toThrow(
+            'Set both LLM_HEARTBEAT_PROVIDER and LLM_HEARTBEAT_MODEL'
+        );
+        expect(() => updateSetupConfig(dataDir, { settings: { ...valid, LLM_HEARTBEAT_PROTOCOL: 'chat' } })).toThrow(
+            'requires the Decisions protocol'
+        );
+        expect(() =>
+            updateSetupConfig(dataDir, {
+                settings: {
+                    LLM_HEARTBEAT_PROVIDER: 'gemini',
+                    LLM_HEARTBEAT_MODEL: 'gemini-2.5-flash',
+                    LLM_HEARTBEAT_PROTOCOL: 'decisions',
+                },
+            })
+        ).toThrow('requires OpenRouter');
+        updateSetupConfig(dataDir, { settings: valid });
+        expect(() =>
+            updateSetupConfig(dataDir, { unsetSettings: ['LLM_HEARTBEAT_MODEL'] }, { overwrite: true })
+        ).toThrow('Set both LLM_HEARTBEAT_PROVIDER and LLM_HEARTBEAT_MODEL');
+        expect(() =>
+            updateSetupConfig(
+                dataDir,
+                { settings: valid, unsetSettings: ['LLM_HEARTBEAT_PROVIDER'] },
+                { overwrite: true }
+            )
+        ).toThrow('Cannot set and unset');
+        expect(readSetupConfig(dataDir).settings).toEqual(valid);
     });
 
     it('rejects unknown keys, malformed values, and corrupt files without echoing contents', () => {

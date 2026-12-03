@@ -61,6 +61,14 @@ This split uses OpenRouter, Anthropic and Gemini keys for their respective capab
 
 A Gemini-only installation must add **`LLM_PROVIDER=gemini`** to retain its direct routes, or configure `OPENROUTER_API_KEY` for text while keeping Gemini for native capabilities. `GEMINI_EXECUTOR_MODEL` remains a fallback for Gemini routes, and `GEMINI_ADVISOR_MODEL` for a Gemini text advisor; the corresponding `LLM_*_MODEL` overrides take precedence. Existing `.env` files and production configuration are not rewritten by this change. New installs should copy the public `config.example` template, as shown in the installation guide. The legacy `.env.example` is retained unchanged; verify the selected routes with `pnpm setup:check -- --json`.
 
+### Choose models in local setup
+
+Run `pnpm setup` and open **Connect AI → Models**. A fresh guided installation uses one main model for chat, tools and scheduled initiative. You can choose a different main model or give heartbeat its own model. Its options include Bison 31B, Liquid D1.3 Ultra and a custom provider model ID. The main model must support text and tools. OpenRouter validates both when you connect a key or change the main model on a connected installation.
+
+If an existing installation uses different models for chat and tools, the panel shows that split. Choosing a new main model applies it to both. Selecting only heartbeat preserves the split. Choosing inheritance for heartbeat follows the existing tools route. Advisor, vision and search retain their configuration described above.
+
+Model selections live in the installation's `setup-settings.json`. Operator environment settings retain precedence. Stop the runtime before editing the installation in setup. A space-specific heartbeat override still takes precedence in that chat.
+
 ### Scheduled heartbeat model
 
 The `initiative` ritual chooses its heartbeat decision model independently of the models used for chat, tools, advisor, vision and search. A space override takes precedence over the server heartbeat default. With neither setting, the heartbeat inherits the existing tools provider and model.

@@ -1,3 +1,4 @@
+import { SETUP_MODEL_SUGGESTIONS } from './model-catalog';
 import type { SetupSafeStatus } from './service';
 
 export type SetupPageState = SetupSafeStatus;
@@ -12,6 +13,34 @@ function safeJson(value: unknown): string {
         const codePoint = character.codePointAt(0);
         return codePoint === undefined ? '' : `\\u${codePoint.toString(16).padStart(4, '0')}`;
     });
+}
+
+const providerLabels = { openrouter: 'OpenRouter', gemini: 'Gemini', openai: 'OpenAI', anthropic: 'Anthropic' };
+
+function providerOptions(): string {
+    return Object.entries(providerLabels)
+        .map(([provider, label]) => `<option value="${provider}">${label}</option>`)
+        .join('');
+}
+
+function modelInput(role: string): string {
+    return `<label for="model-${role}-id"><span data-i18n="modelId">Model ID</span>
+      <input id="model-${role}-id" data-model-role="${role}" maxlength="200" autocomplete="off" spellcheck="false">
+    </label>`;
+}
+
+function modelSuggestions(): string {
+    return Object.entries(SETUP_MODEL_SUGGESTIONS)
+        .map(([provider, models]) => {
+            const options = models
+                .map(
+                    (model) =>
+                        `<option value="${model.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}"></option>`
+                )
+                .join('');
+            return `<datalist id="model-suggestions-${provider}">${options}</datalist>`;
+        })
+        .join('');
 }
 
 export function renderSetupPage(options: SetupPageOptions): string {
@@ -81,6 +110,13 @@ export function renderSetupPage(options: SetupPageOptions): string {
     .consent input { width:auto; min-height:0; margin-top:4px; }
     .row { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end; }
     .row button { margin-bottom:0; }
+    .models { border-top:1px solid var(--line); padding-top:12px; }
+    .model-role { border:1px solid var(--line); border-radius:9px; padding:8px 10px 10px; }
+    .model-role legend { padding:0 4px; font-size:.88rem; font-weight:650; }
+    .model-role label { display:grid; gap:4px; min-width:0; }
+    .model-columns { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr); gap:8px; }
+    .model-provider,.model-note { margin:0; font-size:.8rem; overflow-wrap:anywhere; }
+    .models .actions { margin-top:5px; }
     .guide { padding-left:20px; color:var(--muted); }
     .guide li { margin:.3rem 0; }
     code { color:var(--text); }
@@ -89,7 +125,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
     .candidate { margin-top:12px; padding:11px 12px; border:1px solid color-mix(in srgb,var(--accent) 45%,var(--line)); border-radius:9px; }
     .footer { margin-top:20px; text-align:center; color:var(--muted); font-size:.8rem; }
     .live { min-height:1.5em; margin-top:12px; text-align:center; color:var(--ok); }
-    @media (max-width:560px) { main { padding-top:20px; } .intro { padding:19px; } .card { padding:15px; } .body,.issue { margin-left:0; } .row { grid-template-columns:1fr; } .row button { width:100%; } }
+    @media (max-width:560px) { main { padding-top:20px; } .intro { padding:19px; } .card { padding:15px; } .body,.issue { margin-left:0; } .row,.model-columns { grid-template-columns:1fr; } .row button { width:100%; } }
   </style>
 </head>
 <body>
@@ -138,6 +174,45 @@ export function renderSetupPage(options: SetupPageOptions): string {
             <button type="submit" data-i18n="saveCheck">Save and check</button>
           </fieldset>
         </form>
+      </details>
+      <details class="models" id="models-panel" hidden>
+        <summary data-i18n="modelsTitle">Models</summary>
+        <p class="help" data-i18n="modelsHelp">Optional. PiPi can run with these defaults.</p>
+        <form id="models-form" method="post" action="/" autocomplete="off">
+          <fieldset id="model-main" class="model-role" disabled>
+            <legend data-i18n="modelMain">Main model</legend>
+            <p class="model-provider help" id="model-main-provider"></p>
+            ${modelInput('main')}
+            <p class="model-note help" id="model-main-note" hidden></p>
+          </fieldset>
+          <fieldset id="model-heartbeat" class="model-role" disabled>
+            <legend data-i18n="modelHeartbeat">Scheduled heartbeat</legend>
+            <label for="model-heartbeat-selection"><span data-i18n="modelHeartbeatChoice">Heartbeat model</span>
+              <select id="model-heartbeat-selection" data-model-role="heartbeat">
+                <option value="inherit" id="model-heartbeat-inherit">Use the main model</option>
+                <option value="bison-31b">Bison 31B</option>
+                <option value="liquid-d1.3-ultra">Liquid D1.3 Ultra</option>
+                <option value="custom" data-i18n="modelCustom">Custom model</option>
+              </select>
+            </label>
+            <div class="model-columns" id="model-heartbeat-custom" hidden>
+              <label for="model-heartbeat-provider"><span data-i18n="modelProvider">Provider</span>
+                <select id="model-heartbeat-provider" data-model-role="heartbeat">${providerOptions()}</select>
+              </label>
+              ${modelInput('heartbeat')}
+              <label for="model-heartbeat-protocol"><span data-i18n="modelProtocol">Protocol</span>
+                <select id="model-heartbeat-protocol" data-model-role="heartbeat">
+                  <option value="chat" data-i18n="modelChatProtocol">Chat</option>
+                  <option value="decisions" id="model-heartbeat-decisions">OpenRouter Decisions</option>
+                </select>
+              </label>
+            </div>
+            <p class="model-provider help" id="model-heartbeat-current"></p>
+            <p class="model-note help" id="model-heartbeat-note" hidden></p>
+          </fieldset>
+          <div class="actions"><button id="models-save" type="submit" data-i18n="saveModels" disabled>Save models</button></div>
+        </form>
+        ${modelSuggestions()}
       </details>
     </div>
   </section>
@@ -224,7 +299,9 @@ export function renderSetupPage(options: SetupPageOptions): string {
   'use strict';
   let state = ${initialState};
   const sessionToken = ${setupToken};
+  const providerLabels = ${safeJson(providerLabels)};
   let busy = false;
+  let writeVersion = 0;
   document.querySelectorAll('#key-form fieldset,#telegram-form fieldset').forEach((fieldset) => { fieldset.disabled = false; });
   let selectedLanguage = state.language || state.metadata?.language || ((navigator.language || 'en').toLowerCase().startsWith('ru') ? 'ru' : 'en');
   const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -232,8 +309,117 @@ export function renderSetupPage(options: SetupPageOptions): string {
     en: { title:'Your PiPi, ready in a few steps',subtitle:'Connect the services privately on this computer. You can leave and continue later.',jeevesTitle:'PiPi starts as Jeeves — your personal assistant.',jeevesBody:'You can change its character, standing rules and role later. Try “be more concise”, “always ask before booking”, or use /pack to see available specializations.',currentCharacter:'Current character: {name}. Your existing choice is preserved.',aiTitle:'Connect AI',aiBody:'OpenRouter provides access to the AI models PiPi uses. Model usage is billed by OpenRouter, separately from ChatGPT or Claude subscriptions.',oauth:'Connect OpenRouter',checkAgain:'Check again',existingKey:'Use an existing API key',keyLabel:'OpenRouter API key',privateKey:'The key goes directly to this local PiPi process. It is never shown to your coding agent.',saveCheck:'Save and check',telegramTitle:'Connect Telegram',botfatherOpen:'Open BotFather in Telegram',botfatherCreate:'Send /newbot, then choose a name and username.',botfatherPaste:'Copy the token BotFather gives you and paste it privately below.',telegramToken:'Telegram bot token',connectBot:'Connect bot',ownerTitle:'Link your account',ownerBody:'Open the one-time link and press Start in the private chat. Return here to confirm the account PiPi found.',ownerLinked:'Your Telegram account is linked.',makeLink:'Create private link',openPipi:'Open my PiPi',candidatePrompt:'Is this your Telegram account?',thisIsMe:'This is me',notMe:'Not me',runtimeTitle:'Try your PiPi',runtimeBody:'Start PiPi here, then send it a message in Telegram. The setup page only calls it ready after a real reply is observed.',runtimeStopped:'PiPi is stopped.',runtimeStarting:'PiPi is starting…',runtimeForeground:'Temporary mode is running. Keep this setup command open.',runtimeBackground:'Background mode is active. You can close this setup.',tryNow:'Try now',background:'Keep running in background',stop:'Stop PiPi',sleep:'Background mode keeps PiPi running after this setup closes and after you sign in. It cannot work while this computer is asleep or turned off.',stopToEdit:'Stop PiPi before changing AI, Telegram, or owner connection settings.',preferences:'Language and time',languageLabel:'Conversation language',timezoneLabel:'Time zone',save:'Save',metadataHelp:'Suggested from this browser. You can change either later.',profileSummary:'Optional: tell PiPi a little about you',profileHelp:'Add up to five short facts, one per line, and a current task. Leave this empty to skip it.',factsLabel:'Useful facts',factsPlaceholder:'I prefer concise answers',taskLabel:'Current task',taskPlaceholder:'Help me plan this week',profileConsent:'Save these details in my private PiPi memory.',saveProfile:'Save optional context',profilePresent:'PiPi already has private owner context. Empty fields here leave it unchanged.',localOnly:'This setup page is available only on this computer.',waiting:'Waiting',checking:'Checking…',ready:'Ready',connected:'Connected',running:'Running',stopped:'Stopped',problem:'Needs attention',retry:'Retry this step',opening:'Opening OpenRouter…',saved:'Saved.',savedRestart:'Saved. Restart PiPi to apply these changes.',existingOwner:'An owner is already linked. PiPi will not replace it.',notSupported:'Background mode is not supported on this system.',verifyFirst:'Send a message to PiPi and wait for its reply before choosing background mode.'},
     ru: { title:'Ваш PiPi — ещё несколько шагов',subtitle:'Подключите сервисы приватно на этом компьютере. Можно закрыть страницу и продолжить позже.',jeevesTitle:'PiPi начинает как Дживс — ваш личный ассистент.',jeevesBody:'Позже можно изменить его характер, постоянные правила и роль. Например: «отвечай короче», «всегда спрашивай перед бронированием»; команда /pack покажет доступные специализации.',currentCharacter:'Текущий характер: {name}. Ваш прежний выбор сохранён.',aiTitle:'Подключите AI',aiBody:'OpenRouter предоставляет доступ к AI-моделям PiPi. Использование моделей оплачивается в OpenRouter отдельно от подписок ChatGPT или Claude.',oauth:'Подключить OpenRouter',checkAgain:'Проверить снова',existingKey:'Использовать существующий API-ключ',keyLabel:'API-ключ OpenRouter',privateKey:'Ключ передаётся прямо локальному процессу PiPi. Coding agent его не увидит.',saveCheck:'Сохранить и проверить',telegramTitle:'Подключите Telegram',botfatherOpen:'Откройте BotFather в Telegram',botfatherCreate:'Отправьте /newbot, затем выберите имя и username.',botfatherPaste:'Скопируйте выданный BotFather токен и приватно вставьте ниже.',telegramToken:'Токен Telegram-бота',connectBot:'Подключить бота',ownerTitle:'Привяжите свой аккаунт',ownerBody:'Откройте одноразовую ссылку и нажмите Start в личном чате. Вернитесь сюда, чтобы подтвердить найденный аккаунт.',ownerLinked:'Ваш аккаунт Telegram привязан.',makeLink:'Создать личную ссылку',openPipi:'Открыть моего PiPi',candidatePrompt:'Это ваш аккаунт Telegram?',thisIsMe:'Это я',notMe:'Не я',runtimeTitle:'Попробуйте PiPi',runtimeBody:'Запустите PiPi здесь и напишите ему в Telegram. Страница назовёт подключение готовым только после фактического ответа.',runtimeStopped:'PiPi остановлен.',runtimeStarting:'PiPi запускается…',runtimeForeground:'Временный режим работает. Не закрывайте команду настройки.',runtimeBackground:'Фоновый режим работает. Настройку можно закрыть.',tryNow:'Попробовать сейчас',background:'Оставить работать в фоне',stop:'Остановить PiPi',sleep:'Фоновый режим продолжает работу после закрытия настройки и после входа в систему. PiPi не работает, пока компьютер спит или выключен.',stopToEdit:'Остановите PiPi, прежде чем менять настройки AI, Telegram или владельца.',preferences:'Язык и время',languageLabel:'Язык общения',timezoneLabel:'Часовой пояс',save:'Сохранить',metadataHelp:'Предложено по настройкам браузера. Позже можно изменить.',profileSummary:'Необязательно: немного расскажите PiPi о себе',profileHelp:'Добавьте до пяти коротких фактов, по одному в строке, и текущую задачу. Можно оставить поля пустыми.',factsLabel:'Полезные факты',factsPlaceholder:'Я предпочитаю краткие ответы',taskLabel:'Текущая задача',taskPlaceholder:'Помоги спланировать эту неделю',profileConsent:'Сохранить эти сведения в моей личной памяти PiPi.',saveProfile:'Сохранить необязательный контекст',profilePresent:'У PiPi уже есть личный контекст владельца. Пустые поля останутся без изменений.',localOnly:'Эта страница настройки доступна только на этом компьютере.',waiting:'Ожидание',checking:'Проверка…',ready:'Готово',connected:'Подключено',running:'Работает',stopped:'Остановлен',problem:'Нужно действие',retry:'Повторить этот шаг',opening:'Открываем OpenRouter…',saved:'Сохранено.',savedRestart:'Сохранено. Перезапустите PiPi, чтобы применить изменения.',existingOwner:'Владелец уже привязан. PiPi не заменит его.',notSupported:'Фоновый режим не поддерживается в этой системе.',verifyFirst:'Сначала напишите PiPi и дождитесь его ответа, затем выберите фоновый режим.'}
   };
-  const t = (key) => strings[selectedLanguage]?.[key] || strings.en[key] || key;
+  const modelStrings = {
+    en: {
+      modelsTitle:'Models', modelsHelp:'Optional. PiPi can run with these defaults.',
+      modelMain:'Main model', modelHeartbeat:'Scheduled heartbeat',
+      modelProvider:'Provider', modelId:'Model ID', modelHeartbeatChoice:'Heartbeat model',
+      modelInherit:'Use the main model', modelCustom:'Custom model', modelProtocol:'Protocol', modelChatProtocol:'Chat',
+      modelInheritSplit:'Use the existing tool model',
+      modelCurrent:'Current: {route}', modelLocked:'Managed by your existing configuration.',
+      modelSplit:'Chat and tools currently use different models.', modelCombine:'Saving the main model applies it to both.',
+      modelShared:'{provider} · Chat and tools',
+      modelMissingKey:'This provider needs an API key.', modelRequired:'Enter a model ID for each route you change.',
+      modelInvalid:'Check the provider, model ID, and protocol in your existing configuration.',
+      saveModels:'Save models',
+    },
+    ru: {
+      modelsTitle:'Модели', modelsHelp:'Необязательно. PiPi может использовать настройки по умолчанию.',
+      modelMain:'Основная модель', modelHeartbeat:'Плановый heartbeat',
+      modelProvider:'Провайдер', modelId:'ID модели', modelHeartbeatChoice:'Модель heartbeat',
+      modelInherit:'Использовать основную модель', modelCustom:'Другая модель', modelProtocol:'Протокол', modelChatProtocol:'Чат',
+      modelInheritSplit:'Использовать текущую модель для инструментов',
+      modelCurrent:'Сейчас: {route}', modelLocked:'Эта модель задана в существующей конфигурации.',
+      modelSplit:'Чат и инструменты сейчас используют разные модели.', modelCombine:'Сохранение основной модели применит её к обоим.',
+      modelShared:'{provider} · Чат и инструменты',
+      modelMissingKey:'Этому провайдеру нужен API-ключ.', modelRequired:'Укажите ID модели для каждой изменённой настройки.',
+      modelInvalid:'Проверьте провайдера, ID модели и протокол в существующей конфигурации.',
+      saveModels:'Сохранить модели',
+    },
+  };
+  const t = (key) => strings[selectedLanguage]?.[key] || modelStrings[selectedLanguage]?.[key] || strings.en[key] || key;
   const savedMessage = () => t(state.metadata?.preferencesPending ? 'savedRestart' : 'saved');
+  const modelRoles = ['main','heartbeat'];
+  const modelDrafts = new Set();
+  const modelField = (role, part) => document.getElementById('model-' + role + (part ? '-' + part : ''));
+  const runtimeIsActive = () => ['ready','starting'].includes(state.runtime?.state);
+  const providerName = (provider) => providerLabels[provider] || provider;
+
+  function heartbeatSettings(route) {
+    const selection = route.selection || 'inherit';
+    return selection === 'custom'
+      ? { selection, provider:route.provider, model:route.model.trim(), protocol:route.protocol || 'chat' }
+      : { selection };
+  }
+
+  function modelChanges() {
+    const changes = {};
+    const main = state.models?.main;
+    if (modelDrafts.has('main') && main && !main.locked) {
+      const model = modelField('main', 'id').value.trim();
+      if (model !== main.model || main.split) changes.main = model;
+    }
+    const heartbeat = state.models?.heartbeat;
+    if (modelDrafts.has('heartbeat') && heartbeat && !heartbeat.locked) {
+      const value = heartbeatSettings({
+        model: modelField('heartbeat', 'id').value,
+        provider: modelField('heartbeat', 'provider').value,
+        selection: modelField('heartbeat', 'selection').value,
+        protocol: modelField('heartbeat', 'protocol').value,
+      });
+      if (JSON.stringify(value) !== JSON.stringify(heartbeatSettings(heartbeat))) changes.heartbeat = value;
+    }
+    return changes;
+  }
+
+  function renderModels(runtimeActive) {
+    document.getElementById('models-panel').hidden = !state.models;
+    if (!state.models) return;
+    for (const role of modelRoles) {
+      const saved = state.models[role];
+      const group = modelField(role);
+      group.disabled = busy || runtimeActive || saved.locked;
+      const modelInput = modelField(role, 'id');
+      const provider = modelField(role, 'provider');
+      if (!modelDrafts.has(role) && modelInput.value !== saved.model) modelInput.value = saved.model;
+      let providerId = saved.provider;
+      if (role === 'main') {
+        provider.textContent = saved.split ? providerName(saved.provider) :
+          t('modelShared').replace('{provider}', providerName(saved.provider));
+      } else {
+        const selection = modelField(role, 'selection');
+        const protocol = modelField(role, 'protocol');
+        modelField(role, 'inherit').textContent = t(state.models.main.split ? 'modelInheritSplit' : 'modelInherit');
+        if (!modelDrafts.has(role)) {
+          provider.value = saved.provider;
+          selection.value = saved.selection || 'inherit';
+          protocol.value = saved.protocol || 'chat';
+        }
+        providerId = provider.value;
+        const custom = selection.value === 'custom';
+        modelField(role, 'custom').hidden = !custom;
+        modelInput.disabled = !custom;
+        provider.disabled = !custom;
+        protocol.disabled = !custom || providerId !== 'openrouter';
+        modelField(role, 'decisions').disabled = providerId !== 'openrouter';
+        if (providerId !== 'openrouter') protocol.value = 'chat';
+        const current = modelField(role, 'current');
+        current.hidden = saved.invalid === true;
+        current.textContent = t('modelCurrent').replace('{route}', providerName(saved.provider) + ' · ' + saved.model);
+      }
+      modelInput.setAttribute('list', 'model-suggestions-' + providerId);
+      const note = modelField(role, 'note');
+      note.textContent = [
+        saved.locked ? t('modelLocked') : '',
+        saved.keyConfigured === false && providerId === saved.provider ? t('modelMissingKey') : '',
+        saved.invalid ? t('modelInvalid') : '',
+        role === 'main' && saved.split ? t('modelSplit') : '',
+        role === 'main' && saved.split && !saved.locked ? t('modelCombine') : '',
+      ].filter(Boolean).join(' ');
+      note.hidden = !note.textContent;
+    }
+    document.getElementById('models-save').disabled = busy || runtimeActive || Object.keys(modelChanges()).length === 0;
+  }
   function statusValue(kind) {
     if (kind === 'ai') {
       if (state.provider?.status) return state.provider.status;
@@ -283,7 +469,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
   function render() {
     const order = ['ai','telegram','owner','runtime'];
     const unlocked = [true, isReady('ai'), isReady('ai') && isReady('telegram'), isReady('ai') && isReady('telegram') && isReady('owner')];
-    const runtimeActive = ['ready','starting'].includes(state.runtime?.state);
+    const runtimeActive = runtimeIsActive();
     order.forEach((kind,index) => {
       const card = document.getElementById('step-' + kind);
       const value = statusValue(kind);
@@ -296,6 +482,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
     });
     const progress = document.querySelectorAll('.progress span');
     order.forEach((kind,index) => { progress[index].className = isReady(kind) ? 'done' : unlocked[index] ? 'current' : ''; });
+    renderModels(runtimeActive);
 
     const character = state.profile;
     const current = character?.currentPack;
@@ -358,6 +545,7 @@ export function renderSetupPage(options: SetupPageOptions): string {
 
   async function request(path, body = {}) {
     if (busy) return null;
+    writeVersion++;
     busy = true; state.issue = undefined; render();
     try {
       const response = await fetch(path, { method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json','X-PiPi-CSRF':sessionToken}, body:JSON.stringify(body) });
@@ -372,10 +560,16 @@ export function renderSetupPage(options: SetupPageOptions): string {
   }
 
   async function refresh() {
+    if (busy) return;
+    const version = writeVersion;
     try {
       const response = await fetch('/api/status', { credentials:'same-origin', cache:'no-store' });
-      if (response.ok) state = await response.json();
-      render();
+      if (response.ok) {
+        const next = await response.json();
+        if (writeVersion !== version) return;
+        state = next;
+        render();
+      }
     } catch (_) { /* the current state remains useful while the helper restarts */ }
   }
 
@@ -397,6 +591,33 @@ export function renderSetupPage(options: SetupPageOptions): string {
 
   document.getElementById('key-form').addEventListener('submit', async (event) => { event.preventDefault(); const input = document.getElementById('openrouter-key'); await request('/api/openrouter/key', { key:input.value }); input.value = ''; });
   document.getElementById('telegram-form').addEventListener('submit', async (event) => { event.preventDefault(); const input = document.getElementById('telegram-token'); await request('/api/telegram', { token:input.value }); input.value = ''; });
+  const modelsForm = document.getElementById('models-form');
+  function editModels(event) {
+    const role = event.target.dataset.modelRole;
+    if (!modelRoles.includes(role) || busy || runtimeIsActive() || state.models?.[role]?.locked) return;
+    modelDrafts.add(role);
+    renderModels(false);
+  }
+  modelsForm.addEventListener('input', editModels);
+  modelsForm.addEventListener('change', editModels);
+  modelsForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy || runtimeIsActive()) return;
+    const changes = modelChanges();
+    const roles = Object.keys(changes);
+    if (!roles.length) return;
+    if (changes.main === '' || (changes.heartbeat?.selection === 'custom' && !changes.heartbeat.model)) {
+      state.issue = { message:t('modelRequired'), retryable:false };
+      render();
+      return;
+    }
+    const result = await request('/api/models', changes);
+    if (result?.state && !result.error) {
+      roles.forEach((role) => modelDrafts.delete(role));
+      renderModels(runtimeIsActive());
+      document.getElementById('live').textContent = t('saved');
+    }
+  });
   document.getElementById('metadata-form').addEventListener('submit', async (event) => { event.preventDefault(); const form = new FormData(event.currentTarget); const result = await request('/api/metadata', { language:String(form.get('language') || ''), timezone:String(form.get('timezone') || '') }); if (result && !result.error) document.getElementById('live').textContent = savedMessage(); });
   document.getElementById('profile-form').addEventListener('submit', async (event) => { event.preventDefault(); const formElement = event.currentTarget; const form = new FormData(formElement); if (form.get('consent') !== 'on') return; const facts = String(form.get('facts') || '').split(/\\r?\\n/).map((fact) => fact.trim()).filter(Boolean); const result = await request('/api/profile', { consent:true, language:String(document.querySelector('#metadata-form select[name=language]').value || ''), timezone:String(document.querySelector('#metadata-form input[name=timezone]').value || ''), facts, currentTask:String(form.get('currentTask') || '') }); if (result && !result.error) { formElement.reset(); document.getElementById('live').textContent = savedMessage(); } });
   document.querySelector('#metadata-form input[name=timezone]').value = state.timezone || state.metadata?.timezone || browserTimeZone;

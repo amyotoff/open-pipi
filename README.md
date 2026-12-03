@@ -127,6 +127,8 @@ setup or manage the current installation.
 1. **Connect AI.** Sign in through OpenRouter or enter an existing key in the private field. PiPi
    checks text and tool calls using that connection; the guided setup does not require a second
    Gemini key. OpenRouter bills model usage separately from ChatGPT or Claude subscriptions.
+   PiPi starts with one model for chat, tools and scheduled heartbeat reviews. Under **Models** you can
+   choose a different main model or give heartbeat its own model.
 2. **Connect Telegram.** Follow the short BotFather guide to create a bot, or enter an existing
    bot token privately. Open the one-time link, press Start in Telegram, then confirm **This is me**
    on the setup page. You do not need to find your numeric Telegram ID.
