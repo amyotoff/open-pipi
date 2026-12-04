@@ -1,6 +1,7 @@
 {
     "name": "open-pipi",
-    "version": "2.9.0",
+    "version": "2.5.0",
+    "releaseName": "PiPi 2.5 Xmass",
     "private": true,
     "description": "Open PiPi — a Telegram-first, owner-operated assistant runtime with memory, planning, and research skills",
     "main": "dist/index.js",

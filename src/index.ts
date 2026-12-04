@@ -1,5 +1,6 @@
 import { initializeOpenTelemetry, shutdownOpenTelemetry } from './observability';
 import path from 'node:path';
+import { appVersion } from './core/app-version';
 import type { ProcessLock } from './setup/process-lock';
 
 const dataDirArgument = process.argv
@@ -7,8 +8,6 @@ const dataDirArgument = process.argv
     ?.slice('--data-dir='.length);
 if (dataDirArgument) process.env.DATA_DIR = path.resolve(dataDirArgument);
 const runtimeMode = process.argv.includes('--runtime-mode=background') ? 'background' : 'foreground';
-
-const APP_VERSION = process.env.npm_package_version || '2.9.0';
 
 let shuttingDown = false;
 let closeDatabaseRef: (() => void) | null = null;
@@ -69,7 +68,7 @@ async function bootstrap() {
     await initializeOpenTelemetry({
         serviceName: 'open-pipi-runtime',
         serviceNamespace: 'open-pipi',
-        serviceVersion: APP_VERSION,
+        serviceVersion: appVersion(),
     });
 
     const config = await import('./config');

@@ -30,6 +30,26 @@ afterEach(async () => {
 });
 
 describe('core/runtime-backup', () => {
+    it('creates an Xmass restore point when a recent older build reported the same version', async () => {
+        const { backup } = await loadModules();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        try {
+            const legacy = await backup.ensureHealthyRestorePoint();
+            delete legacy.app_release;
+            const legacyPath = path.join(process.env.DATA_DIR!, 'backups', legacy.id, 'manifest.json');
+            fs.writeFileSync(legacyPath, JSON.stringify(legacy));
+            vi.setSystemTime(Date.now() + 60_000);
+
+            const current = await backup.ensureHealthyRestorePoint();
+            expect(current.app_version).toBe(legacy.app_version);
+            expect(current.app_release).toBe(require('../../package.json').releaseName);
+            expect(current.id).not.toBe(legacy.id);
+            expect((await backup.ensureHealthyRestorePoint()).id).toBe(current.id);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
     it('creates a runtime backup with a manifest and copied runtime files', async () => {
         const { db, backup } = await loadModules();
         const dataDir = process.env.DATA_DIR!;
