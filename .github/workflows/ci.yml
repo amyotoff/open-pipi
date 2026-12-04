@@ -8,7 +8,8 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Playwright's Chromium dependencies require a supported Ubuntu runner.
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
