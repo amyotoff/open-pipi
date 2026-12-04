@@ -25,6 +25,8 @@ import { CORE_TOOLBOX_TOOL_DECLARATIONS, handleCoreToolboxTool, isCorePrimitiveB
 import { executeToolCall } from './tool-executor';
 import { collectHeartbeatSettings, heartbeatMemoryError, type HeartbeatSettingValues } from './heartbeat-memory';
 import { formatActionReceipt, type ActionReceipt } from './action-receipt';
+import { isNoSendSentinel } from './assistant-reply';
+import { PROGRESS_REACTION, startsWithSocialReaction, stripReactionDirectives } from './message-reactions';
 import {
     addSpanAttributes,
     addSpanEvent,
@@ -214,11 +216,26 @@ function inferMutationKinds(toolName: string, toolArgs?: any): Set<string> {
             kinds.add(candidate.kind);
         }
     }
+    if (toolName === 'followup_create') {
+        kinds.add('save');
+        kinds.add('schedule');
+    }
+    if (toolName === 'followup_cancel') kinds.add('update');
+    if (toolName === 'grounding_add_override') {
+        kinds.add('save');
+        kinds.add('update');
+    }
 
     return kinds;
 }
 
-function isSuccessfulMutationResult(result: string): boolean {
+function isSuccessfulMutationResult(toolName: string, result: string): boolean {
+    if (toolName === 'grounding_add_override') {
+        // This handler returns the active record after the database upsert.
+        // Its user-authored content can legitimately contain words such as "disabled".
+        return /^\[TOOL_RESULT\] Grounding override #\d+ is active for /u.test(result);
+    }
+
     const normalized = result.replace(/\s+/g, ' ').trim();
     if (!normalized || TOOL_RESULT_FAILURE_PATTERN.test(normalized)) return false;
     if (/\b(?:cleared|updated|removed|deleted|cancelled|canceled)\s+0\b/i.test(normalized)) return false;
@@ -284,7 +301,8 @@ async function handleMetaTool(
     callName: string,
     args: any,
     context?: RuntimeExecutionContext,
-    handlers?: Record<string, (args: any, context?: RuntimeExecutionContext) => Promise<string>>
+    handlers?: Record<string, (args: any, context?: RuntimeExecutionContext) => Promise<string>>,
+    onStart?: () => void
 ): Promise<string | null> {
     if (callName === 'list_skills') {
         const { getRegisteredCapabilitiesForContext } = await import('../skills/_registry');
@@ -313,7 +331,7 @@ async function handleMetaTool(
     }
 
     if (handlers) {
-        const coreResult = await handleCoreToolboxTool(callName, args, context, handlers);
+        const coreResult = await handleCoreToolboxTool(callName, args, context, handlers, onStart);
         if (coreResult !== null) {
             return coreResult;
         }
@@ -350,7 +368,12 @@ function claimDailyCostNotice(tier: 'near_limit' | 'over_limit'): boolean {
 
 export async function processWithLLM(
     messages: LLMMessage[],
-    context: RuntimeExecutionContext
+    {
+        foregroundReaction,
+        ...context
+    }: RuntimeExecutionContext & {
+        foregroundReaction?: { requiresText: boolean; onLongToolStart?(): void };
+    }
 ): Promise<{ text: string; failure?: string; suppressed?: 'foreground-turn' }> {
     const latestUserMessage = messages.filter((message) => message.role === 'user').pop()?.content || '';
     return await withSpan(
@@ -804,16 +827,19 @@ export async function processWithLLM(
                     availableHandlers?: Record<
                         string,
                         (args: any, context?: RuntimeExecutionContext) => Promise<string>
-                    >
+                    >,
+                    onStart?: () => void
                 ): Promise<string | null> => {
                     if (callName === ADVISOR_TOOL_NAME) {
                         return await consultAdvisor(args);
                     }
 
-                    return await handleMetaTool(callName, args, runtimeContext, availableHandlers);
+                    return await handleMetaTool(callName, args, runtimeContext, availableHandlers, onStart);
                 };
 
                 let toolRounds = 0;
+                let progressStarted = false;
+                let rejectedSocialTools = false;
                 let finalizationAttempted = false;
                 const successfulMutationKinds = new Set<string>();
                 const successfulMutatingTools = new Set<string>();
@@ -831,6 +857,7 @@ export async function processWithLLM(
                     'Finalization policy:',
                     '- No more tools are available for this turn.',
                     '- Give the user the best concise final answer supported by the tool results already present.',
+                    ...(foregroundReaction ? ['- Give a text answer without reaction tokens.'] : []),
                     '- State failures precisely from those results. Do not invent a temporary outage, a recovery, or a retry.',
                     '- Do not claim that work is still continuing unless a tool result explicitly confirms a background task.',
                     '- Do not mention tool-round limits, internal policies, or this instruction.',
@@ -877,6 +904,11 @@ export async function processWithLLM(
 
                 for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
                     if (!response?.toolCalls.length) break;
+                    if (!context.scheduledInitiative && startsWithSocialReaction(response.text)) {
+                        rejectedSocialTools = true;
+                        response = await finalizeWithoutTools('reaction_cannot_authorize_tools');
+                        break;
+                    }
 
                     toolRounds = round + 1;
                     addSpanEvent('llm.tool_round', {
@@ -892,7 +924,11 @@ export async function processWithLLM(
                     collectHeartbeatSettings(response.toolCalls, heartbeatSettings);
 
                     const hasLongTool = response.toolCalls.some((c: any) => LONG_RUNNING_TOOLS.has(c.name));
-                    if (hasLongTool && !context.scheduledInitiative) {
+                    const wantsProgressReaction =
+                        hasLongTool &&
+                        foregroundReaction?.onLongToolStart &&
+                        response.text.trim() === PROGRESS_REACTION;
+                    if (hasLongTool && !context.scheduledInitiative && !wantsProgressReaction && !progressStarted) {
                         try {
                             await sendContextProgressSignal(context);
                         } catch {
@@ -935,6 +971,16 @@ export async function processWithLLM(
                                     },
                                     handlers,
                                     metaHandler: metaToolHandler,
+                                    onStart:
+                                        wantsProgressReaction &&
+                                        LONG_RUNNING_TOOLS.has(call.name) &&
+                                        allTools.some((tool) => tool.name === call.name)
+                                            ? () => {
+                                                  if (progressStarted) return;
+                                                  progressStarted = true;
+                                                  foregroundReaction.onLongToolStart?.();
+                                              }
+                                            : undefined,
                                 }));
                         } catch (err: any) {
                             checkForegroundTurn();
@@ -959,7 +1005,7 @@ export async function processWithLLM(
                         const mutationKinds = inferMutationKinds(call.name, call.args);
                         const toolSucceeded = receipt
                             ? receipt.completed
-                            : !receiptPolicy && !reminder && isSuccessfulMutationResult(result);
+                            : !receiptPolicy && !reminder && isSuccessfulMutationResult(call.name, result);
                         if (mutationKinds.size > 0 && toolSucceeded) {
                             successfulMutatingTools.add(call.name);
                             for (const kind of mutationKinds) {
@@ -1004,9 +1050,25 @@ export async function processWithLLM(
                     }
                 }
 
-                if (!response?.text && !finalizationAttempted) {
+                const requiresTextReply = () => {
+                    if (
+                        !response?.text.trim() ||
+                        (!rejectedSocialTools &&
+                            (!foregroundReaction || (toolRounds === 0 && !foregroundReaction.requiresText)))
+                    ) {
+                        return false;
+                    }
+                    const text = stripReactionDirectives(response.text);
+                    return !text || isNoSendSentinel(text);
+                };
+                const rejectedReactionReply = requiresTextReply();
+                if ((!response?.text || rejectedReactionReply) && !finalizationAttempted) {
                     response = await finalizeWithoutTools(
-                        response?.toolCalls?.length ? 'tool_budget_exhausted' : 'empty_follow_up'
+                        rejectedReactionReply
+                            ? 'reaction_cannot_replace_text'
+                            : response?.toolCalls?.length
+                              ? 'tool_budget_exhausted'
+                              : 'empty_follow_up'
                     );
                 }
 
@@ -1015,9 +1077,16 @@ export async function processWithLLM(
                     'app.llm.advisor_calls': advisorCalls,
                     'app.llm.finalization_attempted': finalizationAttempted,
                 });
-                const draftResponse = response?.text || '';
+                const draftResponse =
+                    requiresTextReply() || ((rejectedReactionReply || rejectedSocialTools) && !response?.text)
+                        ? 'Не удалось подготовить текстовый ответ. Попробуй ещё раз.'
+                        : response?.text || '';
+                const textAfterTools =
+                    rejectedSocialTools || (foregroundReaction && toolRounds > 0)
+                        ? stripReactionDirectives(draftResponse)
+                        : draftResponse;
                 const guardedResponse = enforceExecutionIntegrity(
-                    draftResponse,
+                    textAfterTools,
                     latestUserMessage,
                     successfulMutationKinds
                 );

@@ -135,6 +135,44 @@ it('picks the heartbeat language from recent human speech in this chat and follo
     expect(heartbeatAim(task)).toContain('conversation language: it.');
 });
 
+it('remembers recent outbound updates in this space and drops a repeat from another signal', async () => {
+    const app = await loadRuntime();
+    const update = 'The evening train is cancelled. The earlier departure still serves the workshop.';
+    const changed = 'A replacement bus will now leave at 18:15.';
+    const wake = async (id: string, hour: number, text: string, chat = 'work') => {
+        app.message(id, text, chat);
+        model.mockResolvedValueOnce(stepFor(`message:${id}`, 'ACT', text));
+        await app.wake(`2026-12-03T${hour}:00:00Z`, chat);
+    };
+    await wake('first', 10, update);
+    await wake('repost', 11, update);
+    expect(model.mock.calls.at(-1)?.[0].previous?.updates).toEqual([update]);
+    expect(app.receipt().outcome).toBe('suppressed:repeated-update');
+    await wake('bus', 12, changed);
+    expect(app.outbox()).toHaveLength(2);
+    await wake('another-space', 13, update, 'family');
+    expect(model.mock.calls.at(-1)?.[0].previous?.updates).toEqual([]);
+    expect(app.receipt('family').outcome).toBe('queued');
+});
+
+it('leaves a promised return to its own handler, even when the general review wakes first', async () => {
+    const app = await loadRuntime();
+    const { createFollowup } = await import('./followups');
+    app.db.ensureSpaceMembership('telegram:work', '9001', 'owner');
+    createFollowup('telegram:work', '9001', {
+        title: 'Workshop options',
+        prompt: 'Compare the two options when the room is ready.',
+        message_contains: 'room is ready',
+    });
+    app.message('workshop', 'The room is ready. The north room is available.');
+    await app.wake('2026-12-03T09:00:00Z');
+    expect(model).not.toHaveBeenCalled();
+    expect(app.outbox()).toHaveLength(0);
+    app.message('other-change', 'A separate delivery now needs a decision.');
+    await app.wake('2026-12-03T10:00:00Z');
+    expect(model.mock.calls[0][0].candidates.map(({ ref }) => ref)).toEqual(['message:other-change']);
+});
+
 it('keeps quiet slots cheap and delivers one scoped change with a factual follow-up receipt', async () => {
     const app = await loadRuntime();
     for (let hour = 9; hour <= 20; hour++) {
@@ -445,6 +483,9 @@ it('formats a decision-only ASK once, with the selected signal as evidence', asy
     const app = await loadRuntime();
     app.message('pending', 'Choose Friday or Monday for the workshop.');
     app.message('unrelated', 'По другому вопросу нужны документы для следующей встречи.');
+    const plan = app.db.getDb().prepare("INSERT INTO todos (space_id, task, status) VALUES (?, ?, 'pending')");
+    plan.run('telegram:work', 'Book the hall once we have a workshop date.');
+    plan.run('telegram:family', 'Book a surprise holiday.');
     model.mockResolvedValueOnce({
         type: 'ASK',
         signalRef: 'message:pending',
@@ -466,7 +507,11 @@ it('formats a decision-only ASK once, with the selected signal as evidence', asy
         description: 'Choose Friday or Monday for the workshop.',
     });
     expect(JSON.parse(writer.mock.calls[0][0].prompt).aim).toContain('conversation language: ru.');
+    expect(JSON.parse(writer.mock.calls[0][0].prompt).plans).toEqual([
+        expect.objectContaining({ description: 'Open todo: Book the hall once we have a workshop date.' }),
+    ]);
     expect(writer.mock.calls[0][0].prompt).not.toContain('По другому вопросу');
+    expect(writer.mock.calls[0][0].prompt).not.toContain('surprise holiday');
     expect(app.outbox()).toHaveLength(1);
     expect(app.receipt()).toMatchObject({ outcome: 'queued', step: 'ASK', reasonRef: 'message:pending' });
 

@@ -3,6 +3,7 @@ import { parseSpacePolicyRecord } from './space-preferences';
 export const INITIATIVE_TEMPLATE_ID = 'daily_initiative';
 export const RITUAL_WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'] as const;
 export type RitualWeekday = (typeof RITUAL_WEEKDAYS)[number];
+export type RitualSkip = { date: string; timeZone: string };
 
 type RhythmRule = {
     times_local: string[];
@@ -29,6 +30,7 @@ export type InitiativeRhythmChanges = {
         until_date: string;
     };
     clear_override?: boolean;
+    extend_override_days?: number;
 };
 
 export type InitiativeSlot = {
@@ -42,6 +44,7 @@ type InitiativeSchedule = {
     legacy?: RhythmRule;
     timeZone: string;
     ordinaryTimeZone: string;
+    skip?: RitualSkip;
 };
 
 const DAY_MS = 86_400_000;
@@ -65,6 +68,10 @@ function localMinute(at: number, formatter: Intl.DateTimeFormat): string {
 
 function localDay(at: number, formatter: Intl.DateTimeFormat): string {
     return localMinute(at, formatter).slice(0, 10);
+}
+
+export function ritualLocalDate(at: Date, timeZone: string): string {
+    return localDay(at.getTime(), localFormatter(timeZone));
 }
 
 function offsetAt(probe: number, formatter: Intl.DateTimeFormat): number {
@@ -198,12 +205,17 @@ export function configureInitiativeRhythm(
         changes.base_times_local === undefined &&
         changes.base_weekdays === undefined &&
         changes.override === undefined &&
+        changes.extend_override_days === undefined &&
         !changes.clear_override
     ) {
         throw new Error('No initiative changes were provided.');
     }
-    if (changes.clear_override && changes.override !== undefined) {
-        throw new Error('Choose either a replacement temporary rhythm or an early end to the existing one.');
+    if (
+        [changes.clear_override, changes.override !== undefined, changes.extend_override_days !== undefined].filter(
+            Boolean
+        ).length > 1
+    ) {
+        throw new Error('Choose one change to the temporary rhythm: replace, extend, or end it.');
     }
 
     const next = { ...current };
@@ -229,6 +241,20 @@ export function configureInitiativeRhythm(
             weekdays: validateWeekdays(changes.override.weekdays ?? RITUAL_WEEKDAYS),
             until_date: untilDate,
         };
+    }
+    if (changes.extend_override_days !== undefined) {
+        const override = activeInitiativeOverride(current, timeZone, now);
+        if (!override) throw new Error('There is no active temporary rhythm to extend.');
+
+        const days = changes.extend_override_days;
+        if (!Number.isSafeInteger(days) || days < 1) {
+            throw new Error('Provide a positive number of whole days to extend the temporary rhythm.');
+        }
+        const until = new Date(Date.parse(`${override.until_date}T00:00:00Z`) + days * DAY_MS);
+        if (Number.isNaN(until.getTime()) || until.getUTCFullYear() > 9999) {
+            throw new Error('The extended end date is out of range.');
+        }
+        next.override = { ...override, until_date: until.toISOString().slice(0, 10) };
     }
     return next;
 }
@@ -284,9 +310,23 @@ function endOfOverride(untilDate: string, formatter: Intl.DateTimeFormat): numbe
 }
 
 export function nextInitiativeSlot(
-    { rhythm, legacy, timeZone, ordinaryTimeZone }: InitiativeSchedule,
+    schedule: InitiativeSchedule,
     after: Date = new Date(),
     ordinaryOnly = false
+): InitiativeSlot | undefined {
+    const slot = findNextInitiativeSlot(schedule, after, ordinaryOnly);
+    const skip = schedule.skip;
+    if (slot && skip && ritualLocalDate(slot.at, skip.timeZone) === skip.date) {
+        const end = endOfOverride(skip.date, localFormatter(skip.timeZone));
+        return findNextInitiativeSlot(schedule, new Date(end - 1), ordinaryOnly);
+    }
+    return slot;
+}
+
+function findNextInitiativeSlot(
+    { rhythm, legacy, timeZone, ordinaryTimeZone }: InitiativeSchedule,
+    after: Date,
+    ordinaryOnly: boolean
 ): InitiativeSlot | undefined {
     const overrideFormatter = localFormatter(timeZone);
     const override =
@@ -326,7 +366,7 @@ export function activeInitiativeOverride(
     now: Date
 ): RhythmOverride | undefined {
     const override = rhythm.override;
-    if (override && localDay(now.getTime(), localFormatter(timeZone)) <= override.until_date) {
+    if (override && ritualLocalDate(now, timeZone) <= override.until_date) {
         return override;
     }
 }

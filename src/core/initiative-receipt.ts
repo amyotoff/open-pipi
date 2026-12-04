@@ -40,6 +40,23 @@ export function getInitiativeDeliveries(spaceId: string, key: string): DeliveryR
         .all(spaceId, key) as DeliveryReceipt[];
 }
 
+/** What this room has already seen or has in its delivery queue, including across restarts. */
+export function recentHeartbeatUpdates(spaceId: string, slot: Date): string[] {
+    const since = new Date(slot.getTime() - 48 * 60 * 60 * 1000).toISOString();
+    const rows = getDb()
+        .prepare(
+            `
+            SELECT json_extract(d.payload_json, '$.content.text') AS text
+            FROM timeline_events r JOIN outbox d ON d.space_id = r.space_id AND d.correlation_id = r.id
+            WHERE r.space_id = ? AND r.type = ? AND r.happened_at BETWEEN ? AND ?
+              AND d.status IN ('queued', 'processing', 'sent') AND json_type(d.payload_json, '$.content.text') = 'text'
+            GROUP BY text ORDER BY MAX(r.happened_at) DESC LIMIT 8
+        `
+        )
+        .all(spaceId, reviewType, since, slot.toISOString()) as { text: string }[];
+    return rows.map(({ text }) => text);
+}
+
 const evidenceQueries = {
     message: 'SELECT content AS evidence FROM messages WHERE id = ? AND space_id = ?',
     task: 'SELECT title AS evidence FROM tasks WHERE id = ? AND space_id = ?',

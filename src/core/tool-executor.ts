@@ -38,7 +38,8 @@ type MetaHandler = (
     callName: string,
     args: any,
     context?: RuntimeExecutionContext,
-    handlers?: HandlerMap
+    handlers?: HandlerMap,
+    onStart?: () => void
 ) => Promise<string | null>;
 type SandboxWorkspaceMount = {
     workspaceRoot: string;
@@ -350,8 +351,9 @@ export async function executeToolCall(args: {
     context: RuntimeExecutionContext;
     handlers: HandlerMap;
     metaHandler?: MetaHandler;
+    onStart?: () => void;
 }): Promise<string> {
-    const { toolName, toolArgs, context, handlers, metaHandler } = args;
+    const { toolName, toolArgs, context, handlers, metaHandler, onStart } = args;
     return await withSpan(
         'tool.execute',
         {
@@ -509,6 +511,7 @@ export async function executeToolCall(args: {
                     const relativeToolPath = normalizeRelativePath(packTool.script_relative_path, 'relative_tool_path');
                     const workspaceMount = resolveSandboxWorkspaceMount(spacePolicy.workspace_path);
 
+                    onStart?.();
                     const sandboxResult = await runPackToolViaSandboxd({
                         tool_name: packTool.id,
                         project_root: projectRoot,
@@ -539,7 +542,7 @@ export async function executeToolCall(args: {
                 }
 
                 const metaResult = metaHandler
-                    ? await metaHandler(toolName, normalizedToolArgs, runtimeContext, handlers)
+                    ? await metaHandler(toolName, normalizedToolArgs, runtimeContext, handlers, onStart)
                     : null;
                 let result: string;
 
@@ -557,6 +560,7 @@ export async function executeToolCall(args: {
                         });
                     }
 
+                    onStart?.();
                     result = await handler(normalizedToolArgs, runtimeContext);
                 }
 

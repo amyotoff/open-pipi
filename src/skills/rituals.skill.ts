@@ -54,14 +54,27 @@ function requireRitualAuthority(
     return { ok: true, spaceId, userId: context.userId };
 }
 
-function formatRitualLine(ritual: RitualSummary): string {
-    const lastRun = ritual.last_run_at ? `; last run ${ritual.last_run_at.substring(0, 16).replace('T', ' ')}` : '';
-    const schedule = ritual.initiative_schedule || describeRitualSchedule(ritual.schedule_value, ritual.frequency);
+function formatRitualDetails(ritual: RitualSummary): string[] {
+    return [
+        ritual.initiative_schedule ||
+            `Schedule: ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)} (${ritual.time_zone}).`,
+        `Status: ${ritual.status}`,
+        ritual.skip &&
+            `Scheduled runs skipped on ${ritual.skip.date} (${ritual.skip.timeZone}). ${ritual.status === 'active' ? 'Resumes automatically afterward.' : 'The skip expires after that date.'}`,
+        ritual.only_topic && `Only topic for this digest: ${ritual.only_topic}`,
+        ritual.notification_rule && `Initiative notification preference: ${ritual.notification_rule}`,
+        ritual.heartbeat_model,
+    ].filter((line): line is string => Boolean(line));
+}
 
-    return `- ${ritual.key}
-  ${ritual.title}
-  ${schedule}${ritual.heartbeat_model ? `\n  ${ritual.heartbeat_model}` : ''}
-  Status: ${ritual.status}${lastRun}`;
+function formatRitualLine(ritual: RitualSummary): string {
+    const number = RITUAL_KEYS.indexOf(ritual.key) + 1;
+    return [
+        `${number}. ${ritual.title} (${ritual.key})`,
+        ...[ritual.description, ritual.send_when, ...formatRitualDetails(ritual)]
+            .filter(Boolean)
+            .map((line) => `   ${line}`),
+    ].join('\n');
 }
 
 const skill: SkillManifest = {
@@ -81,12 +94,12 @@ const skill: SkillManifest = {
         {
             name: 'ritual_list',
             description:
-                'List the rituals for this space, including when and why initiative is scheduled to wake next.',
+                'Use for “what do you do on your own?” or to inspect the built-in routines in the current space. Present the returned numbers and titles in a concise numbered list in the user’s language. Include the actual schedules and timezones, purpose and when each sends, and any active temporary rhythm with its expiry or skip. Show paused or unavailable status if present. Preserve the returned numbers even if some routines are missing; they identify the rituals in follow-up requests.',
             parameters: { type: Type.OBJECT, properties: {} },
         },
         {
             name: 'ritual_configure',
-            description: `Configure a ritual in this space. Use initiative as the sole record of the heartbeat model, ordinary schedule and temporary rhythm. Read them with ritual_list. When the owner also specifies what merits a message, save just that behavioral clause in their language via grounding_add_override (kind rule, subject "${HEARTBEAT_RULE_SUBJECT}" or reuse its existing subject). A settings-only request needs no memory write. Exact reminders have their own tools.`,
+            description: `Configure one routine in this space. For numbers or “this one”, use the key from the numbered ritual_list or the routine that is clearly in focus. If the reference is unclear, ask which routine. Use initiative as the sole record of the heartbeat model, ordinary schedule and temporary rhythm. For digest topics use only_topic. For what merits an initiative message, save just that behavioral clause in the user's language via grounding_add_override (kind rule, subject "${HEARTBEAT_RULE_SUBJECT}" or reuse its existing subject). A settings-only request needs no memory write. Exact reminders have their own tools.`,
             parameters: {
                 type: Type.OBJECT,
                 properties: {
@@ -98,6 +111,20 @@ const skill: SkillManifest = {
                     enabled: {
                         type: Type.BOOLEAN,
                         description: 'Whether the ritual should stay active.',
+                    },
+                    skip_today: {
+                        type: Type.BOOLEAN,
+                        description:
+                            'Skip remaining scheduled runs of this routine for the current local day. Resume its existing schedule automatically afterward, including any still-active temporary rhythm. Use for “skip today” after resolving which routine the user means.',
+                    },
+                    only_topic: {
+                        type: Type.STRING,
+                        description:
+                            'Morning, evening, or weekly digest only. Restrict its notes to this short topic label in the user’s language. Use for “keep only transport” when that digest is in focus.',
+                    },
+                    clear_only_topic: {
+                        type: Type.BOOLEAN,
+                        description: 'Morning, evening, or weekly digest only. Remove its existing topic restriction.',
                     },
                     time_local: {
                         type: Type.STRING,
@@ -154,6 +181,11 @@ const skill: SkillManifest = {
                         type: Type.BOOLEAN,
                         description: 'Initiative only. End the temporary rhythm now and return to the ordinary rhythm.',
                     },
+                    extend_override_days: {
+                        type: Type.INTEGER,
+                        description:
+                            'Initiative only. For “extend it another week”, pass 7 to extend the active temporary rhythm from its current expiry. Its hours and days stay the same. Use only if the intended target is the temporary initiative rhythm.',
+                    },
                     heartbeat_preset: {
                         type: Type.STRING,
                         enum: Object.keys(HEARTBEAT_PRESETS),
@@ -208,7 +240,7 @@ const skill: SkillManifest = {
                 return '[TOOL_RESULT] No day/week rituals are defined for this space yet.';
             }
 
-            return `[TOOL_RESULT] Rituals for ${access.spaceId}:\n${rituals.map(formatRitualLine).join('\n')}`;
+            return `[TOOL_RESULT] Built-in routines in this space:\n${rituals.map(formatRitualLine).join('\n')}`;
         },
 
         async ritual_configure(args: RitualChanges & { ritual_key: RitualKey }, context?: ExecutionContext) {
@@ -220,6 +252,10 @@ const skill: SkillManifest = {
                 args.clear_heartbeat_model === true;
             if (changesModel && !memberHasTrustFlag(access.spaceId, access.userId, 'can_change_policies')) {
                 return '[TOOL_RESULT] You do not have permission to change the heartbeat model in this space.';
+            }
+            const changesTopic = args.only_topic !== undefined || args.clear_only_topic === true;
+            if (changesTopic && !memberHasTrustFlag(access.spaceId, access.userId, 'can_change_policies')) {
+                return '[TOOL_RESULT] You do not have permission to change the digest topic in this space.';
             }
 
             try {
@@ -235,12 +271,7 @@ const skill: SkillManifest = {
                         weekdays: override.weekdays?.length ? override.weekdays : undefined,
                     },
                 });
-                const schedule =
-                    ritual.initiative_schedule ||
-                    `Schedule: ${describeRitualSchedule(ritual.schedule_value, ritual.frequency)}`;
-                return `[TOOL_RESULT] Ritual "${ritual.title}" updated.
-${schedule}${ritual.heartbeat_model ? `\n${ritual.heartbeat_model}` : ''}
-Status: ${ritual.status}`;
+                return `[TOOL_RESULT] Ritual "${ritual.title}" updated.\n${formatRitualDetails(ritual).join('\n')}`;
             } catch (error: any) {
                 return `[TOOL_RESULT] ${error.message}`;
             }

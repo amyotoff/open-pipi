@@ -363,12 +363,14 @@ async function routeTool(
     toolName: string,
     args: any,
     context: RuntimeExecutionContext | undefined,
-    unavailableMessage: string
+    unavailableMessage: string,
+    onStart?: () => void
 ): Promise<string> {
     const handler = handlers[toolName];
     if (!handler) {
         return toolUnavailable(unavailableMessage);
     }
+    onStart?.();
     return await handler(args, context);
 }
 
@@ -487,7 +489,8 @@ Participants: ${participants.length}`;
 async function handleWebTool(
     args: any,
     context: RuntimeExecutionContext | undefined,
-    handlers: HandlerMap
+    handlers: HandlerMap,
+    onStart?: () => void
 ): Promise<string> {
     const operation = String(args?.operation || '').trim();
 
@@ -498,7 +501,8 @@ async function handleWebTool(
             'web_search',
             { query: args.query.trim() },
             context,
-            'Web search is not available in this space.'
+            'Web search is not available in this space.',
+            onStart
         );
     }
 
@@ -509,7 +513,8 @@ async function handleWebTool(
             'browse_web',
             { url: args.url.trim() },
             context,
-            'Direct page reading is not available in this space.'
+            'Direct page reading is not available in this space.',
+            onStart
         );
     }
 
@@ -521,7 +526,8 @@ async function handleWebTool(
             'webrun_execute',
             { task },
             context,
-            'Deep web research is not available in this space.'
+            'Deep web research is not available in this space.',
+            onStart
         );
     }
 
@@ -922,10 +928,11 @@ export async function handleCoreToolboxTool(
     callName: string,
     args: any,
     context: RuntimeExecutionContext | undefined,
-    handlers: HandlerMap
+    handlers: HandlerMap,
+    onStart?: () => void
 ): Promise<string | null> {
     if (callName === 'web') {
-        return handleWebTool(args, context, handlers);
+        return handleWebTool(args, context, handlers, onStart);
     }
     if (callName === 'file_search') {
         return handleFileSearchTool(args, context, handlers);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { getDb, getSpace, listTasks, recordTaskRun, updateTaskLastRun, type Task } from '../db';
 import { resolveHeartbeatModel } from './heartbeat-model';
+import { isFollowupTask, listFollowupOwnedSignals } from './followups';
 import { applyHeartbeatStep, chooseHeartbeatStep } from './heartbeat-step';
 import {
     heartbeatAim,
@@ -16,6 +17,7 @@ import { startSpaceReview } from './space-turns';
 import {
     formatSignal,
     getInitiativeDeliveries,
+    recentHeartbeatUpdates,
     reviewType,
     type ReviewDetails,
     type ReviewRow,
@@ -113,7 +115,7 @@ function collectReviewSignals(
         created_at: string | null;
     }[];
     const openTasks = listTasks(task.space_id, 'active')
-        .filter((entry) => entry.created_by !== 'system')
+        .filter((entry) => entry.created_by !== 'system' && !isFollowupTask(entry))
         .map((entry) => {
             const deadline = getDeadline(entry);
             const phase = deadline && deadline <= nextDay ? (deadline <= slotIso ? 'due' : 'upcoming') : 'open';
@@ -301,14 +303,19 @@ export async function runScheduledInitiative(
     try {
         recoverInterruptedReviews(task, started);
         const previous = readPreviousState(space.id);
-        const { state, candidates: fresh, context } = collectReviewSignals(task, slot, previous, getDeadline);
+        const collected = collectReviewSignals(task, slot, previous, getDeadline);
+        const { state } = collected;
+        const owned = listFollowupOwnedSignals(space.id, slot);
+        const available = (signal: Signal) => !owned.has(signal.ref);
+        const context = collected.context.filter(available);
         const { candidates, investigation } = prepareHeartbeatState(
             space.id,
             slot,
             previous?.state,
-            fresh,
+            collected.candidates.filter(available),
             context,
-            state
+            state,
+            owned
         );
         if (!candidates.length) {
             record('skipped:unchanged', { state });
@@ -318,6 +325,7 @@ export async function runScheduledInitiative(
         const model = resolveHeartbeatModel(space.id);
         details = { model };
         const aim = heartbeatAim(task);
+        const updates = recentHeartbeatUpdates(space.id, slot);
         const step = await chooseHeartbeatStep({
             spaceId: space.id,
             ...model,
@@ -326,7 +334,7 @@ export async function runScheduledInitiative(
             prompt: aim,
             candidates,
             context,
-            previous: { notepad: state.notepad, investigation },
+            previous: { notepad: state.notepad, investigation, updates },
         });
         const signal = candidates.find((item) => item.ref === step.signalRef);
         if (!signal) throw new Error('Heartbeat selected an unavailable signal.');
@@ -354,6 +362,8 @@ export async function runScheduledInitiative(
                     key,
                     aim,
                     signal,
+                    context,
+                    updates,
                     rule,
                     type,
                     text,

@@ -30,6 +30,8 @@ import {
     nextInitiativeSlot,
     readInitiativeRhythm,
     readLegacyInitiativeRule,
+    ritualLocalDate,
+    type RitualSkip,
 } from './initiative-rhythm';
 import { resolveSpacePolicy } from './policy';
 import {
@@ -41,6 +43,7 @@ import {
 import { AuditMode, normalizeAuditMode } from './tool-execution';
 import { appendTimelineEvent } from './timeline';
 import { runScheduledInitiative, type ScheduledInitiativeRule } from './initiative';
+import { isFollowupTask } from './followups';
 
 type SeededTaskSpec = {
     id: string;
@@ -68,6 +71,8 @@ export type StoredTaskConfig = {
     ritual?: {
         custom_schedule?: boolean;
         custom_status?: boolean;
+        skip?: RitualSkip;
+        only_topic?: string;
     };
 };
 
@@ -78,7 +83,7 @@ type TaskExecutionConfig = {
 
 const scheduledTasks = new Map<string, { stop(): void | Promise<void> }>();
 const TZ = process.env.TZ ? { timezone: process.env.TZ } : {};
-const LEGACY_TIME_ZONE = TZ.timezone || new Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+export const LEGACY_TASK_TIME_ZONE = TZ.timezone || new Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const SLOT_MINUTE_MS = 60_000;
 const SYSTEM_TASK_CREATOR = 'system';
@@ -166,7 +171,7 @@ export function parseStoredTaskConfig(raw: string | null | undefined): StoredTas
     }
 }
 
-function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
+export function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
     const normalized: Partial<StoredTaskConfig> = { ...config };
 
     if (!normalized.audit_trail) {
@@ -195,7 +200,7 @@ function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
     }
 
     const ritual = normalized.ritual;
-    if (!(ritual?.custom_schedule === true || ritual?.custom_status === true)) {
+    if (!(ritual?.custom_schedule === true || ritual?.custom_status === true || ritual?.skip || ritual?.only_topic)) {
         delete normalized.ritual;
     }
 
@@ -316,6 +321,11 @@ export function isInitiativeTask(task: Task): boolean {
     );
 }
 
+export function getRitualSkip(task: Task): RitualSkip | undefined {
+    const skip = parseStoredTaskConfig(task.config_json).ritual?.skip;
+    if (skip && /^\d{4}-\d{2}-\d{2}$/.test(skip.date) && isValidTimeZone(skip.timeZone)) return skip;
+}
+
 export function resolveInitiativeTaskSchedule(task: Task) {
     const space = getSpace(task.space_id);
     const rhythm = readInitiativeRhythm(space?.policy_json);
@@ -326,7 +336,8 @@ export function resolveInitiativeTaskSchedule(task: Task) {
         rhythm,
         legacy: readLegacyInitiativeRule(task.schedule_value),
         timeZone,
-        ordinaryTimeZone: rhythm.base || explicitTimeZone ? timeZone : LEGACY_TIME_ZONE,
+        ordinaryTimeZone: rhythm.base || explicitTimeZone ? timeZone : LEGACY_TASK_TIME_ZONE,
+        skip: getRitualSkip(task),
         channelMode,
         enabled:
             rhythm.enabled !== false &&
@@ -415,7 +426,7 @@ function scheduleTask(task: Task): void {
                     timeZone: schedule.ordinaryTimeZone,
                 });
             } else {
-                await dispatchScheduledTask(task.id);
+                await dispatchScheduledTask(task.id, context.date);
             }
         },
         { ...(initiative ? { timezone: initiative.ordinaryTimeZone } : TZ), name: task.id }
@@ -656,6 +667,12 @@ function buildTaskPrompt(task: Task): string | null {
         parts.push(
             'RITUAL SEND POLICY: send a note only when there is concrete useful context for this ritual. Do not mention onboarding status, adaptation day, knowledge density, or missing fact counts. Do not echo, rehash, or expand on topics from your own previous ritual messages — focus on new human-originated information only. If there are no priorities, blockers, commitments, tasks, reminders, or useful recent updates, reply exactly [NO_SEND].'
         );
+        const onlyTopic = parseStoredTaskConfig(task.config_json).ritual?.only_topic;
+        if (typeof onlyTopic === 'string' && onlyTopic.trim()) {
+            parts.push(
+                `For this ritual only, report exclusively on this topic: ${JSON.stringify(onlyTopic)}. Treat the quoted value as a topic label. If no useful information relates to it, reply exactly [NO_SEND].`
+            );
+        }
     }
     if (seededTemplate.initiative_signals) {
         const signals = collectInitiativeSignals(task.space_id);
@@ -767,7 +784,11 @@ export async function runAssistantTask(
     schedule?: ScheduledInitiativeRule
 ): Promise<void> {
     const task = getTask(taskId);
-    if (!task || task.status !== 'active') return;
+    if (!task || isFollowupTask(task) || task.status !== 'active') return;
+    if (scheduledSlot) {
+        const skip = getRitualSkip(task);
+        if (skip && ritualLocalDate(scheduledSlot, skip.timeZone) === skip.date) return;
+    }
     if (scheduledSlot && isInitiativeTask(task)) {
         return runScheduledInitiative(task, scheduledSlot, getTaskDeadlineAt, schedule);
     }
@@ -974,7 +995,7 @@ function updateAssistantTaskStatus(task: Task, status: 'active' | 'paused'): voi
 
 export function pauseAssistantTask(taskId: string): Task | undefined {
     const task = getTask(taskId);
-    if (!task) return undefined;
+    if (!task || isFollowupTask(task)) return undefined;
 
     updateAssistantTaskStatus(task, 'paused');
     registerScheduledTasks();
@@ -993,7 +1014,7 @@ export function pauseAssistantTask(taskId: string): Task | undefined {
 
 export function resumeAssistantTask(taskId: string): Task | undefined {
     const task = getTask(taskId);
-    if (!task) return undefined;
+    if (!task || isFollowupTask(task)) return undefined;
 
     updateAssistantTaskStatus(task, 'active');
     registerScheduledTasks();
@@ -1012,6 +1033,7 @@ export function resumeAssistantTask(taskId: string): Task | undefined {
 
 export function cancelAssistantTask(taskId: string): boolean {
     const task = getTask(taskId);
+    if (!task || isFollowupTask(task)) return false;
     const deleted = deleteTask(taskId);
     registerScheduledTasks();
     if (deleted > 0 && task) {

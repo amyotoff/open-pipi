@@ -53,7 +53,7 @@ type DecisionInput = {
     prompt: string;
     candidates: HeartbeatSignal[];
     context: HeartbeatSignal[];
-    previous?: { notepad?: HeartbeatStep['notepad']; investigation?: HeartbeatSignal | null };
+    previous?: { notepad?: HeartbeatStep['notepad']; investigation?: HeartbeatSignal | null; updates?: string[] };
 };
 
 function recordDecisionUsage(model: string, usage: LLMResponse['usage'], spaceId?: string): void {

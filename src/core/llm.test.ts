@@ -139,6 +139,55 @@ afterEach(() => {
 });
 
 describe('core/llm initiative and grounding', () => {
+    it.each([
+        {
+            outcome: 'a saved reaction preference',
+            subject: 'Message reactions',
+            content: 'off',
+            toolResult:
+                '[TOOL_RESULT] Grounding override #42 is active for telegram:chat-1: rule / Message reactions -> off',
+            draft: 'Запомнил: в этом чате больше не буду ставить реакции.',
+            expected: 'Запомнил: в этом чате больше не буду ставить реакции.',
+        },
+        {
+            outcome: 'a saved style preference that contains failure words',
+            subject: 'Conversation style',
+            content: 'Extra acknowledgments are disabled.',
+            toolResult:
+                '[TOOL_RESULT] Grounding override #42 is active for telegram:chat-1: rule / Conversation style -> Extra acknowledgments are disabled.',
+            draft: 'Обновил настройку: буду отвечать без лишних подтверждений.',
+            expected: 'Обновил настройку: буду отвечать без лишних подтверждений.',
+        },
+        {
+            outcome: 'a rejected override',
+            subject: 'Message reactions',
+            content: 'off',
+            toolResult: '[TOOL_RESULT] You do not have permission to change grounding in this space.',
+            draft: 'Запомнил: в этом чате больше не буду ставить реакции.',
+            expected: 'Не выполнил: в этом ходе не было успешного инструмента, изменяющего данные.',
+        },
+    ])('guards a natural confirmation after $outcome', async ({ subject, content, toolResult, draft, expected }) => {
+        const name = 'grounding_add_override';
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({ toolCalls: [{ name, args: { kind: 'rule', subject, content } }] })
+            .mockResolvedValueOnce({ text: draft });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name }],
+            toolResults: { [name]: toolResult },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Запомни моё предпочтение.' }], {
+            userId: '111',
+            spaceId: 'telegram:chat-1',
+            allowedTools: [name],
+        });
+
+        expect(result.text).toBe(expected);
+    });
+
     it('keeps ritual settings out of a mixed grounding rule across tool batches in one turn', async () => {
         const behavior = 'На плановых проверках отмечай только новые сигналы и спрашивай, если нужно моё решение.';
         const mixed = `Сегодня, 2026-12-03, проверь в 23:22 на модели gpt-6-sol. ${behavior}`;
@@ -189,7 +238,8 @@ describe('core/llm initiative and grounding', () => {
             registeredTools: [{ name: grounding.name }, { name: configure.name }],
             toolResults: {
                 ritual_configure: '[TOOL_RESULT] Initiative schedule and model updated.',
-                grounding_add_override: '[TOOL_RESULT] Grounding override saved.',
+                grounding_add_override:
+                    '[TOOL_RESULT] Grounding override #1 is active for telegram:chat-1: rule / Preferences',
             },
         });
         const context = { userId: '111', spaceId: 'telegram:chat-1' };
@@ -386,6 +436,30 @@ describe('core/llm advisor strategy', () => {
                 toolName: 'reminder_set',
             })
         );
+    });
+
+    it('confirms the saved trigger from the follow-up receipt instead of rejecting a real save', async () => {
+        const name = 'followup_create';
+        const saved = 'Вернусь с вариантами завтра в 09:00.';
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({ toolCalls: [{ name, args: {} }] })
+            .mockResolvedValueOnce({ text: 'Записал: вернусь завтра с вариантами.' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name }],
+            receiptPolicy: {},
+            toolResults: { [name]: '[TOOL_RESULT] Follow-up saved.' },
+            toolReceipts: { [name]: { message: saved, completed: true } },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Завтра вернись с вариантами.' }], {
+            userId: '111',
+            allowedTools: [name],
+        });
+
+        expect(result.text).toBe(saved);
     });
 
     it('reports an uncertain outcome and suppresses a retry using a registered receipt policy', async () => {

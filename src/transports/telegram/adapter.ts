@@ -15,7 +15,7 @@ import {
     registerTelegramFallbackHandlers,
     startTelegramBot,
 } from '../../channels/telegram';
-import { sendMessageToChat, sendFileToChat } from '../../channels/telegram-send';
+import { sendMessageToChat, sendFileToChat, setTelegramMessageReaction } from '../../channels/telegram-send';
 import { logError, logWarn, summarizeError } from '../../utils/logging';
 import { normalizeTelegramMessage } from './normalizer';
 import { renderForTelegram } from './renderer';
@@ -23,6 +23,7 @@ import { TELEGRAM_CAPABILITIES } from './capabilities';
 import type {
     DeliveryResult,
     IncomingAttachment,
+    MessageReaction,
     OutgoingMessage,
     ResolvedAttachment,
     TransportAdapter,
@@ -132,6 +133,16 @@ export class TelegramTransportAdapter implements TransportAdapter {
 
     async getCapabilities(): Promise<TransportCapabilities> {
         return TELEGRAM_CAPABILITIES;
+    }
+
+    react(
+        destination: TransportDestination,
+        transportMessageId: string,
+        emoji: MessageReaction,
+        signal?: AbortSignal
+    ): Promise<boolean> {
+        // Telegram message IDs are unique within the chat, including its topics.
+        return setTelegramMessageReaction(destination.endpointId, transportMessageId, emoji, signal);
     }
 
     /**

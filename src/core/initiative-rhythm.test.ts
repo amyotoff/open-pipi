@@ -93,4 +93,26 @@ describe('initiative rhythm', () => {
         expect(ordinary?.schedule.timeZone).toBe(ROME);
         expect(nextInitiativeSlot(schedule, new Date('2026-12-04T23:50:00Z'))).toEqual(ordinary);
     });
+
+    it('extends an active rhythm from its local expiry and rejects ambiguous or expired extensions', () => {
+        const now = new Date('2026-03-27T23:30:00Z');
+        const rhythm = configureInitiativeRhythm(
+            {},
+            BASE,
+            { override: { times_local: ['15:00'], weekdays: ['sat'], until_date: '2026-03-28' } },
+            ROME,
+            now
+        );
+        expect(configureInitiativeRhythm(rhythm, BASE, { extend_override_days: 7 }, ROME, now).override).toEqual({
+            times_local: ['15:00'],
+            weekdays: ['sat'],
+            until_date: '2026-04-04',
+        });
+        expect(() =>
+            configureInitiativeRhythm(rhythm, BASE, { extend_override_days: 7, clear_override: true }, ROME, now)
+        ).toThrow('Choose one change');
+        expect(() =>
+            configureInitiativeRhythm(rhythm, BASE, { extend_override_days: 7 }, ROME, new Date('2026-03-28T23:00:00Z'))
+        ).toThrow('no active temporary rhythm');
+    });
 });

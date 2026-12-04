@@ -20,9 +20,10 @@ describe('task-scheduler', () => {
     it('reseeds active spaces once on startup and registers assistant tasks', async () => {
         vi.resetModules();
 
-        const cronSchedule = vi.fn(() => ({ stop: vi.fn() }));
+        const cronSchedule = vi.fn((_expression: string, _callback: () => Promise<void>) => ({ stop: vi.fn() }));
         const ensureDefaultAssistantTasksForActiveSpaces = vi.fn(() => 2);
         const registerScheduledTasks = vi.fn(() => 5);
+        const checkFollowups = vi.fn(async () => undefined);
 
         vi.doMock('node-cron', () => ({
             default: {
@@ -42,6 +43,7 @@ describe('task-scheduler', () => {
         }));
         vi.doMock('./agents/reminders', () => ({ checkReminders: vi.fn(async () => undefined) }));
         vi.doMock('./core/healthcheck', () => ({ runHeartbeat: vi.fn(async () => undefined) }));
+        vi.doMock('./core/followups', () => ({ checkFollowups }));
         vi.doMock('./db', async () => {
             const actual = await vi.importActual<typeof import('./db')>('./db');
             return {
@@ -57,6 +59,9 @@ describe('task-scheduler', () => {
 
         expect(ensureDefaultAssistantTasksForActiveSpaces).toHaveBeenCalledTimes(1);
         expect(registerScheduledTasks).toHaveBeenCalledTimes(1);
-        expect(cronSchedule).toHaveBeenCalled();
+        const [expression, heartbeat] = cronSchedule.mock.calls[0];
+        expect(expression).toBe('* * * * *');
+        await heartbeat();
+        expect(checkFollowups).toHaveBeenCalledTimes(1);
     });
 });

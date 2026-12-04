@@ -20,6 +20,15 @@ import {
 } from '../core/runtime-context';
 import { normalizeAuditMode } from '../core/tool-execution';
 import { generateTaskBoard, taskBoardFilePath } from '../core/html-artifacts';
+import {
+    allowsFollowups,
+    cancelFollowup,
+    createFollowup,
+    describeFollowup,
+    followupReceipt,
+    isFollowupTask,
+    listActiveFollowups,
+} from '../core/followups';
 
 type ExecutionContext = Partial<RuntimeExecutionContext>;
 type TaskCreateArgs = {
@@ -69,6 +78,15 @@ function requireTaskAuthority(
     }
 
     return { ok: true, chatId: channelRef, spaceId, userId: context.userId };
+}
+
+function requireFollowupAuthority(context?: ExecutionContext) {
+    const access = requireTaskAuthority(context);
+    if (!access.ok) return access;
+    if (context?.taskId || context?.scheduledInitiative || !allowsFollowups(access.spaceId, access.userId)) {
+        return { ok: false as const, message: '[TOOL_ERROR] Follow-ups require a foreground chat in full mode.' };
+    }
+    return access;
 }
 
 function formatTaskLine(task: {
@@ -178,7 +196,57 @@ const skill: SkillManifest = {
         required_trust_flag: 'can_assign_tasks',
         pack_tags: ['jeeves', 'tutor', 'office', 'reporter'],
     },
+    toolMeta: {
+        followup_create: { action_receipt: {} },
+        followup_cancel: { action_receipt: {} },
+    },
     tools: [
+        {
+            name: 'followup_create',
+            description:
+                'Save a one-time return with a concrete result requested in this chat, such as “tomorrow, come back with options”. Provide a future time, a signal in this chat, or both. This returns the result once.',
+            parameters: {
+                type: Type.OBJECT,
+                properties: {
+                    title: { type: Type.STRING, description: 'Short title in the language of the chat.' },
+                    prompt: {
+                        type: Type.STRING,
+                        description:
+                            'Requested result and relevant facts or constraints already shared here. Use the requester’s language.',
+                    },
+                    due_at: {
+                        type: Type.STRING,
+                        description: 'Future UTC ISO timestamp resolved in the space timezone.',
+                    },
+                    signal_ref: {
+                        type: Type.STRING,
+                        description:
+                            'Alternatively, return when the state of a scoped record changes. Use its exact task:<id>, todo:<id>, or atelier:<id> reference.',
+                    },
+                    message_contains: {
+                        type: Type.STRING,
+                        description:
+                            'Alternatively, return when a new human message in this chat contains this exact literal phrase. Only watches this chat. Use a specific phrase and leave out signal_ref.',
+                    },
+                },
+                required: ['title', 'prompt'],
+            },
+        },
+        {
+            name: 'followup_list',
+            description: 'List the open one-time returns and their triggers in this chat.',
+            parameters: { type: Type.OBJECT, properties: {} },
+        },
+        {
+            name: 'followup_cancel',
+            description:
+                'Close an open one-time return when the user says it is no longer needed, including “пока не надо”. Use followup_list if the matching ID is missing.',
+            parameters: {
+                type: Type.OBJECT,
+                properties: { followup_id: { type: Type.STRING, description: 'Exact ID of the return to close.' } },
+                required: ['followup_id'],
+            },
+        },
         {
             name: 'task_create',
             description:
@@ -292,6 +360,48 @@ const skill: SkillManifest = {
         },
     ],
     handlers: {
+        async followup_create(args: Parameters<typeof createFollowup>[2], context?: ExecutionContext) {
+            const access = requireFollowupAuthority(context);
+            if (!access.ok) return access.message;
+            try {
+                const task = createFollowup(access.spaceId, access.userId, args, context?.turnId);
+                context?.reportActionReceipt?.({
+                    message: followupReceipt(task),
+                    completed: task.status === 'active',
+                    evidence: { id: task.id, status: task.status, trigger: describeFollowup(task) },
+                });
+                if (task.status !== 'active')
+                    return `[TOOL_RESULT] Follow-up "${task.title}" is already ${task.status}.`;
+                tryRegenerateTaskBoard(access.spaceId);
+                return `[TOOL_RESULT] Follow-up saved.\nID: ${task.id}\nTitle: ${task.title}\nTrigger: ${describeFollowup(task)}`;
+            } catch (error) {
+                return `[TOOL_ERROR] ${error instanceof Error ? error.message : 'Could not save the follow-up.'}`;
+            }
+        },
+
+        async followup_list(_args: unknown, context?: ExecutionContext) {
+            const access = requireFollowupAuthority(context);
+            if (!access.ok) return access.message;
+            const tasks = listActiveFollowups(access.spaceId);
+            return tasks.length
+                ? `[TOOL_RESULT] Open follow-ups:\n${tasks.map((task) => `- ${task.id} — ${task.title} (${describeFollowup(task)})`).join('\n')}`
+                : '[TOOL_RESULT] No open follow-ups in this space.';
+        },
+
+        async followup_cancel(args: { followup_id: string }, context?: ExecutionContext) {
+            const access = requireFollowupAuthority(context);
+            if (!access.ok) return access.message;
+            const task = cancelFollowup(access.spaceId, access.userId, args.followup_id);
+            if (!task) return '[TOOL_ERROR] Follow-up was not found in this space.';
+            context?.reportActionReceipt?.({
+                message: followupReceipt(task),
+                completed: task.status === 'cancelled',
+                evidence: { id: task.id, status: task.status },
+            });
+            tryRegenerateTaskBoard(access.spaceId);
+            return `[TOOL_RESULT] Follow-up "${task.title}" is ${task.status}.`;
+        },
+
         async task_create(args: TaskCreateArgs, context?: ExecutionContext) {
             const access = requireTaskAuthority(context);
             if (!access.ok) return access.message;
@@ -339,7 +449,9 @@ const skill: SkillManifest = {
             const access = requireTaskAuthority(context);
             if (!access.ok) return access.message;
 
-            const tasks = args.include_inactive ? listTasks(access.spaceId) : listTasks(access.spaceId, 'active');
+            const tasks = listTasks(access.spaceId, args.include_inactive ? undefined : 'active').filter(
+                (task) => !isFollowupTask(task)
+            );
 
             if (tasks.length === 0) {
                 return '[TOOL_RESULT] No scheduled assistant tasks found for this space.';
@@ -359,7 +471,7 @@ const skill: SkillManifest = {
             if (!access.ok) return access.message;
 
             const task = getTask(args.task_id);
-            if (!task || task.space_id !== access.spaceId) {
+            if (!task || task.space_id !== access.spaceId || isFollowupTask(task)) {
                 return `[TOOL_RESULT] Task "${args.task_id}" was not found in this space.`;
             }
 
@@ -376,7 +488,7 @@ const skill: SkillManifest = {
             if (!access.ok) return access.message;
 
             const task = getTask(args.task_id);
-            if (!task || task.space_id !== access.spaceId) {
+            if (!task || task.space_id !== access.spaceId || isFollowupTask(task)) {
                 return `[TOOL_RESULT] Task "${args.task_id}" was not found in this space.`;
             }
 
@@ -401,7 +513,7 @@ const skill: SkillManifest = {
             if (!access.ok) return access.message;
 
             const task = getTask(args.task_id);
-            if (!task || task.space_id !== access.spaceId) {
+            if (!task || task.space_id !== access.spaceId || isFollowupTask(task)) {
                 return `[TOOL_RESULT] Task "${args.task_id}" was not found in this space.`;
             }
 
@@ -418,7 +530,7 @@ const skill: SkillManifest = {
             if (!access.ok) return access.message;
 
             const task = getTask(args.task_id);
-            if (!task || task.space_id !== access.spaceId) {
+            if (!task || task.space_id !== access.spaceId || isFollowupTask(task)) {
                 return `[TOOL_RESULT] Task "${args.task_id}" was not found in this space.`;
             }
 

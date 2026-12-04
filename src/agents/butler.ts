@@ -10,6 +10,13 @@ import { addSpanAttributes, addSpanEvent, recordActiveSpanException, withSpan } 
 import { classifyMessageRoute } from '../core/local-triage';
 import type { MessageOptions } from '../channels/_types';
 import { beginForegroundTurn } from '../core/space-turns';
+import {
+    reactionInstructions,
+    readMessageReactionPreference,
+    readAcknowledgmentReaction,
+    stripReactionDirectives,
+    type IncomingReaction,
+} from '../core/message-reactions';
 
 /** An empty options object is noise; callers that pass nothing should pass nothing. */
 function messageOptions(options: MessageOptions): MessageOptions | undefined {
@@ -67,6 +74,7 @@ type ButlerInput = {
     taskId?: string;
     suppressNoSend?: boolean;
     correlationId?: string;
+    reaction?: IncomingReaction;
     scheduledInitiative?: { deliveryKey: string; interrupted(): boolean };
 };
 
@@ -100,6 +108,7 @@ export async function handleButlerMessage(
                   taskId: arg1.taskId,
                   suppressNoSend: arg1.suppressNoSend,
                   correlationId: arg1.correlationId,
+                  reaction: arg1.reaction,
                   scheduledInitiative: arg1.scheduledInitiative,
                   spaceId:
                       arg1.spaceId ||
@@ -135,7 +144,9 @@ export async function handleButlerMessage(
         async (): Promise<ButlerOutcome> => {
             const routing = input.scheduledInitiative
                 ? { route: 'complex', source: 'scheduled_initiative' }
-                : await classifyMessageRoute(input.text);
+                : readMessageReactionPreference(input.text)
+                  ? { route: 'complex', source: 'reaction_preference' }
+                  : await classifyMessageRoute(input.text);
             const simple = routing.route === 'simple';
             const spaceId = input.spaceId;
             addSpanAttributes({ 'app.butler.simple': simple });
@@ -149,6 +160,7 @@ export async function handleButlerMessage(
             });
 
             let responseText: string;
+            const reaction = !input.taskId && !input.scheduledInitiative ? input.reaction : undefined;
 
             if (simple) {
                 const { llmMessages, systemPrompt } = composeConversationContext({
@@ -163,7 +175,12 @@ export async function handleButlerMessage(
                     .join('\n');
                 const prompt = history ? `${history}\nUser: ${input.text}` : input.text;
 
-                const result = await processWithOllama(prompt, systemPrompt);
+                const result = await processWithOllama(
+                    prompt,
+                    reaction && !reaction.requiresText
+                        ? `${systemPrompt}\n\n${reactionInstructions(true, false)}`
+                        : systemPrompt
+                );
                 responseText = result.text;
                 addSpanAttributes({ 'app.butler.engine': result.fromOllama ? 'ollama' : 'llm_fallback' });
                 logEvent('triage', { simple: true, ollama: result.fromOllama, routing_source: routing.source });
@@ -178,6 +195,10 @@ export async function handleButlerMessage(
                     channelRef: input.channelRef,
                     scheduledPrompt: input.scheduledInitiative ? input.text : undefined,
                 });
+                const progress = reaction && new AbortController();
+                if (reaction && llmMessages[0]?.role === 'system') {
+                    llmMessages[0].content += `\n\n${reactionInstructions(!reaction.requiresText, reaction.allowProgress)}`;
+                }
                 const response = await processWithLLM(llmMessages, {
                     chatId: input.channel === 'telegram' ? input.channelRef : undefined,
                     userId: input.senderId,
@@ -186,8 +207,18 @@ export async function handleButlerMessage(
                     channelRef: input.channelRef,
                     taskId: input.taskId,
                     turnId: input.correlationId,
+                    ...(reaction && progress
+                        ? {
+                              foregroundReaction: {
+                                  requiresText: reaction.requiresText,
+                                  ...(reaction.allowProgress
+                                      ? { onLongToolStart: () => void reaction.send('👀', progress.signal) }
+                                      : {}),
+                              },
+                          }
+                        : {}),
                     ...(input.scheduledInitiative ? { scheduledInitiative: input.scheduledInitiative } : {}),
-                });
+                }).finally(() => progress?.abort());
                 if (response.suppressed || input.scheduledInitiative?.interrupted()) {
                     return { status: 'suppressed', reason: 'foreground-turn' };
                 }
@@ -203,6 +234,12 @@ export async function handleButlerMessage(
                 });
             }
 
+            const acknowledgment = reaction && !reaction.requiresText && readAcknowledgmentReaction(responseText);
+            if (acknowledgment && !isNoSendSentinel(acknowledgment.fallback)) {
+                if (await reaction.send(acknowledgment.emoji)) return { status: 'no_send' };
+                responseText = acknowledgment.fallback;
+            }
+            if (!input.scheduledInitiative) responseText = stripReactionDirectives(responseText);
             const unsanitizedResponseText = responseText;
             responseText = cleanAssistantReply(responseText, input.text);
             if (!responseText && unsanitizedResponseText.trim()) {
@@ -214,7 +251,10 @@ export async function handleButlerMessage(
                 return { status: 'suppressed', reason: 'unsolicited_tail_or_topic' };
             }
 
-            if ((input.taskId || input.suppressNoSend) && isNoSendSentinel(responseText)) {
+            if (
+                (input.taskId || input.suppressNoSend || (reaction && !reaction.requiresText)) &&
+                isNoSendSentinel(responseText)
+            ) {
                 addSpanEvent('assistant.butler.reply_suppressed', { reason: 'no_send_sentinel' });
                 logInfo('BUTLER', 'reply_suppressed', {
                     task_id: input.taskId,

@@ -14,6 +14,7 @@ import { getGroundingSnapshot } from '../core/grounding-context';
 import type { GroundingOverrideKind } from '../core/grounding-types';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
 import { resolveSpacePreferences } from '../core/space-preferences';
+import { MESSAGE_REACTION_RULE } from '../core/message-reactions';
 
 type ExecutionContext = Partial<RuntimeExecutionContext>;
 
@@ -85,7 +86,8 @@ const skill: SkillManifest = {
         {
             name: 'grounding_add_override',
             description:
-                'Add or update a small grounding override when reality in this space has changed. For a heartbeat notification preference, reuse its existing rule subject and save only what the owner wants to hear about. Read and change the schedule and model with the ritual tools.',
+                'Add or update a small grounding override when reality in this space has changed. For a heartbeat notification preference, reuse its existing rule subject and save only what the owner wants to hear about. Read and change the schedule and model with the ritual tools.' +
+                ` For an explicit standing request to change emojis or native message reactions, use kind "rule", subject "${MESSAGE_REACTION_RULE}", and content "off" for none, "sparse" for fewer, or "on" to restore the usual behavior. A temporary preference applies only to the current reply.`,
             parameters: {
                 type: Type.OBJECT,
                 properties: {

@@ -301,6 +301,72 @@ describe('core/tasks', () => {
         expect(db.getTaskRuns(taskId).map((run) => run.result)).toEqual(['skipped:unchanged']);
     });
 
+    it('extends initiative, skips selected routines for the space day, and keeps a digest topic scoped', async () => {
+        const { db, tasks, mocks } = await loadTasksModule('UTC');
+        const { getRegisteredHandlers } = await import('../skills/_registry');
+        const { executeToolCall } = await import('./tool-executor');
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-03T23:59:00Z'));
+        const room = db.ensureTelegramSpace('ritual-preferences', 'group', 'Routines');
+        db.updateSpacePolicy(room.id, { timezone: 'Europe/Rome' });
+        db.ensureSpaceMembership(room.id, '9001', 'owner');
+        db.ensureSpaceMembership(room.id, '9002', 'member');
+        const context = { channel: 'telegram', channelRef: room.external_ref, spaceId: room.id, userId: '9001' };
+        const run = (toolName: string, toolArgs: Record<string, unknown> = {}, userId = context.userId) =>
+            executeToolCall({ toolName, toolArgs, context: { ...context, userId }, handlers: getRegisteredHandlers() });
+        const configure = (ritual_key: string, args: Record<string, unknown>, userId?: string) =>
+            run('ritual_configure', { ritual_key, ...args }, userId);
+
+        await configure('morning', { time_local: '00:01' });
+        await configure('evening', { time_local: '00:01' });
+        expect(await configure('initiative', { extend_override_days: 7 })).toContain('no active temporary rhythm');
+        await configure('initiative', {
+            override: { times_local: ['01:01'], weekdays: ['fri', 'sat'], until_date: '2026-12-04' },
+        });
+        const extended = await configure('initiative', { extend_override_days: 7 });
+        expect(extended).toContain('Temporary rhythm: 01:01 on fri, sat (Europe/Rome) through 2026-12-11');
+        expect(extended).toContain('Ordinary rhythm: 10:30 on mon, tue, wed, thu, fri');
+        expect(await configure('initiative', { skip_today: true })).toMatch(/Next review: .*5 Dec 2026.*01:01/);
+        expect(await configure('morning', { skip_today: true })).toContain('skipped on 2026-12-04 (Europe/Rome)');
+        expect(await configure('morning', { only_topic: 'финансы' }, '9002')).toContain('permission');
+        expect(await configure('morning', { only_topic: 'транспорт' })).toContain(
+            'Only topic for this digest: транспорт'
+        );
+
+        const listed = await run('ritual_list');
+        expect(listed).toMatch(/1\. Morning briefing \(morning\)/);
+        expect(listed).toMatch(/2\. Evening wrap-up \(evening\)/);
+        expect(listed).toMatch(/3\. Weekly reset \(weekly\)/);
+        expect(listed).toMatch(/4\. Daily self-directed work \(initiative\)/);
+        expect(listed).toContain('Schedule: daily at 00:01 (UTC)');
+        expect(listed).toContain('Sends a note when there is concrete, useful material');
+        expect(listed.match(/Only topic for this digest: транспорт/g)).toHaveLength(1);
+
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+        const promptsFor = (id: string) =>
+            mocks.handleButlerMessage.mock.calls.map(([input]) => input).filter(({ taskId }) => taskId?.endsWith(id));
+        expect(promptsFor(':briefing_morning')).toHaveLength(0);
+        expect(promptsFor(':wrapup_evening').map(({ text }) => text)).toHaveLength(1);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
+
+        vi.setSystemTime(new Date('2026-12-04T23:59:00Z'));
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+        expect(await run('ritual_list')).not.toContain('Scheduled runs skipped');
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+        expect(promptsFor(':briefing_morning').map(({ text }) => text)).toEqual([
+            expect.stringContaining('report exclusively on this topic: "транспорт"'),
+        ]);
+        expect(promptsFor(':wrapup_evening').every(({ text }) => !text.includes('транспорт'))).toBe(true);
+        expect(getInitiativeReviews(db, room.id)).toEqual([
+            expect.objectContaining({ slot: '2026-12-05T00:01:00.000Z', rule: expect.stringContaining('2026-12-11') }),
+        ]);
+        expect(await configure('morning', { clear_only_topic: true })).not.toContain('Only topic');
+        expect(await run('ritual_list')).not.toContain('транспорт');
+    });
+
     it('keeps the previous scheduler timezone for inherited hours until a space timezone or ordinary rhythm is set', async () => {
         const { db, tasks } = await loadTasksModule('Europe/Rome');
         const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
