@@ -164,7 +164,11 @@ describe('feature smokes', () => {
             new Date().toISOString()
         );
         const { default: skill } = await loadSkill<any>('./tasks.skill', () => {
-            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+            vi.doMock('../agents/butler', () => ({
+                handleButlerMessage: vi
+                    .fn<typeof import('../agents/butler').handleButlerMessage>()
+                    .mockResolvedValue({ status: 'no_send' }),
+            }));
             vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
         });
         expect(

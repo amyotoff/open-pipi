@@ -68,6 +68,14 @@ const skill: SkillManifest = {
         `ALTER TABLE shopping_list ADD COLUMN space_id TEXT`,
     ],
 
+    automationAliases: {
+        add_shopping_item: { tool: 'shopping_add', args: ({ item, quantity }) => ({ item, quantity }) },
+        list_shopping_items: { tool: 'shopping_list', args: () => ({}) },
+        complete_shopping_item: { tool: 'shopping_complete', args: ({ item_id, item }) => ({ item_id, item }) },
+        complete_all_shopping_items: { tool: 'shopping_complete_all', args: () => ({}) },
+        remove_shopping_item: { tool: 'shopping_remove', args: ({ item_id, item }) => ({ item_id, item }) },
+    },
+
     tools: [
         {
             name: 'shopping_add',

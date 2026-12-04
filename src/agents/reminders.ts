@@ -102,19 +102,17 @@ export async function checkReminders(): Promise<void> {
             const preferences = resolveSpacePreferences(resolvedSpaceId);
             const notification = buildReminderNotification(r, preferences);
 
-            if (resolvedSpaceId) {
-                await sendSpaceMessage(
-                    resolvedSpaceId,
-                    notification.text,
-                    notification.subject ? { subject: notification.subject } : undefined
-                );
-            } else {
-                await sendChannelMessage(
-                    'telegram',
-                    r.chat_jid,
-                    notification.text,
-                    notification.subject ? { subject: notification.subject } : undefined
-                );
+            const occurrenceKey = `reminder:${r.id}:${r.remind_at}`;
+            const deliveryOptions = {
+                idempotencyKey: occurrenceKey,
+                correlationId: occurrenceKey,
+                ...(notification.subject ? { subject: notification.subject } : {}),
+            };
+            const delivery = resolvedSpaceId
+                ? await sendSpaceMessage(resolvedSpaceId, notification.text, deliveryOptions)
+                : await sendChannelMessage('telegram', r.chat_jid, notification.text, deliveryOptions);
+            if (!delivery.success) {
+                throw new Error(delivery.error || 'Reminder was not accepted by the outbox.');
             }
 
             if (r.schedule_type === 'cron' && r.schedule_value) {
@@ -146,7 +144,11 @@ export async function checkReminders(): Promise<void> {
             } else {
                 db.prepare("UPDATE reminders SET status = 'done' WHERE id = ?").run(r.id);
             }
-            logEvent('reminder_fired', { id: r.id, space_id: resolvedSpaceId, channel_ref: r.chat_jid });
+            logEvent(delivery.messageId?.startsWith('suppressed:') ? 'reminder_suppressed' : 'reminder_fired', {
+                id: r.id,
+                space_id: resolvedSpaceId,
+                channel_ref: r.chat_jid,
+            });
         } catch (err) {
             console.error(`[REMINDERS] Failed to send reminder #${r.id}:`, err);
             db.prepare("UPDATE reminders SET status = 'pending' WHERE id = ? AND status = 'processing'").run(r.id);

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { getDb } from '../db';
+import { appVersion, releaseName } from './app-version';
 
 const BACKUPS_DIRNAME = 'backups';
 const BACKUP_PAYLOAD_DIRNAME = 'payload';
@@ -20,6 +21,7 @@ export interface RuntimeBackupManifest {
     health_status: 'unknown' | 'healthy';
     created_at: string;
     app_version: string;
+    app_release?: string;
     payload_dir: string;
     data_dir: string;
     db_path: string;
@@ -35,10 +37,6 @@ export interface RuntimeBackupManifest {
     };
     warnings: string[];
     files: RuntimeBackupFileEntry[];
-}
-
-function appVersion(): string {
-    return process.env.npm_package_version || '2.5.0';
 }
 
 function nowIso(): string {
@@ -231,6 +229,7 @@ export async function createRuntimeBackup(
         health_status: options?.healthStatus || 'unknown',
         created_at: createdAt,
         app_version: appVersion(),
+        app_release: releaseName,
         payload_dir: BACKUP_PAYLOAD_DIRNAME,
         data_dir: dataDir(),
         db_path: dbPath(),
@@ -258,6 +257,7 @@ export async function ensureHealthyRestorePoint(): Promise<RuntimeBackupManifest
     if (
         latestHealthy &&
         latestHealthy.app_version === appVersion() &&
+        latestHealthy.app_release === releaseName &&
         now - new Date(latestHealthy.created_at).getTime() < HEALTHY_RESTORE_POINT_MAX_AGE_MS
     ) {
         return latestHealthy;

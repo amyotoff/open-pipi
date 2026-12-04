@@ -4,12 +4,28 @@ All notable changes to Open PiPi will be documented in this file.
 
 ## [Unreleased]
 
+## [2.5.0] — PiPi 2.5 Xmass (December 2026)
+
+Xmass follows v2.9.0 and uses the Git tag `v2.5.0`. The July 2026 entry below records an earlier untagged release with the same package number.
+
 ### Added
 
 - `pnpm setup` opens a resumable, loopback-only onboarding page for private OpenRouter connection,
   Telegram bot validation, one-time owner pairing, and an explicit foreground or supported
   background start. It begins with Jeeves as an adaptable personal-assistant character, preserves
   existing character choices, and exposes only secret-free status to coding agents.
+- Set a chat’s ordinary check-in rhythm and a temporary schedule with an expiry. Ask for a numbered list of routines, extend a temporary rhythm, narrow a brief to one topic, or skip today's edition.
+- Save a promise to return at a specific time, when a tracked record changes, or when an agreed phrase appears in the chat. The scheduler checks the original conversation and subsequent updates, delivers the result once, and respects cancellation.
+- Telegram supports native reactions on the original message. A heart can acknowledge thanks. PiPi can show 👀 when long-running work starts and send the result in text. Reaction preferences can be changed in the chat.
+- Scheduled reviews can connect a new fact to an existing plan, ask a specific question, wait, or stay quiet. Select a dedicated heartbeat model in setup or in the chat. The Bison 31B and Liquid d1.3 Ultra presets use OpenRouter Decisions.
+- Find the conversation around a remembered decision, transcribe Telegram voice messages with an explicitly configured audio model, and resolve shopping-list items by name.
+
+### Changed
+
+- Heartbeat uses the chat’s language, keeps routing and rhythm in heartbeat settings, and checks previous outbound updates before sending another. A quiet slot with no new signal costs zero model calls.
+- Phone calls and store shopping have separate capability modules. Calls report the verified outcome. Store adapters return the cart total, fees and checkout link. Two offline demo merchants exercise this flow.
+- Setup offers one main model and an optional heartbeat model. Existing installations with separate routes can change heartbeat independently.
+- Direct Node launches use the package version for telemetry, restore points and space behavior snapshots.
 
 ## [2.9.0] — 2026-09-09
 

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { appVersion } from '../core/app-version';
 
 const root = path.resolve(__dirname, '..', '..');
 
@@ -9,6 +10,15 @@ function read(relativePath: string): string {
 }
 
 describe('repository release contract', () => {
+    it('reports the package version when launched directly by node', () => {
+        vi.stubEnv('npm_package_version', undefined);
+        try {
+            expect(appVersion()).toBe(JSON.parse(read('package.json')).version);
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
     it('keeps local and GitHub quality gates on the same authoritative command', () => {
         const packageJson = JSON.parse(read('package.json')) as { scripts: Record<string, string> };
         const workflow = read('.github/workflows/ci.yml');

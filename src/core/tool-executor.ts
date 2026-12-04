@@ -21,6 +21,7 @@ import {
 } from '../skills/_registry';
 import { resolveAllowedCapabilities, resolveSpacePolicyForContext } from './policy';
 import { RuntimeExecutionContext } from './runtime-context';
+import type { ActionReceipt } from './action-receipt';
 import { AuditMode, normalizeAuditMode, ToolExecutionSpec } from './tool-execution';
 import { runPackToolViaSandboxd } from './sandbox-client';
 import { addSpanAttributes, addSpanEvent, recordToolCallTelemetry, withSpan } from '../observability';
@@ -37,7 +38,8 @@ type MetaHandler = (
     callName: string,
     args: any,
     context?: RuntimeExecutionContext,
-    handlers?: HandlerMap
+    handlers?: HandlerMap,
+    onStart?: () => void
 ) => Promise<string | null>;
 type SandboxWorkspaceMount = {
     workspaceRoot: string;
@@ -181,6 +183,7 @@ const APPROVAL_DETAIL_MAX_CHARS = 120;
 export function describeApprovalRequest(spec: ToolExecutionSpec, args: Record<string, unknown>): string {
     const reason = spec.approval_reason || `running the "${spec.tool_name}" tool`;
     const fields = spec.approval_detail_fields ?? [];
+    const maxLength = spec.approval_single_use ? Infinity : APPROVAL_DETAIL_MAX_CHARS;
 
     const details = fields
         .map((field) => {
@@ -191,9 +194,7 @@ export function describeApprovalRequest(spec: ToolExecutionSpec, args: Record<st
             const trimmed = rendered.trim();
             if (!trimmed) return null;
 
-            return `${field}: ${
-                trimmed.length > APPROVAL_DETAIL_MAX_CHARS ? `${trimmed.slice(0, APPROVAL_DETAIL_MAX_CHARS)}…` : trimmed
-            }`;
+            return `${field}: ${trimmed.length > maxLength ? `${trimmed.slice(0, maxLength)}…` : trimmed}`;
         })
         .filter((entry): entry is string => entry !== null);
 
@@ -350,8 +351,9 @@ export async function executeToolCall(args: {
     context: RuntimeExecutionContext;
     handlers: HandlerMap;
     metaHandler?: MetaHandler;
+    onStart?: () => void;
 }): Promise<string> {
-    const { toolName, toolArgs, context, handlers, metaHandler } = args;
+    const { toolName, toolArgs, context, handlers, metaHandler, onStart } = args;
     return await withSpan(
         'tool.execute',
         {
@@ -475,7 +477,15 @@ export async function executeToolCall(args: {
             }
 
             const logId = beginAuditLog(spec, context, auditMode, normalizedToolArgs);
-            const runtimeContext = logId ? { ...context, toolExecutionId: logId } : context;
+            let receipt: ActionReceipt | undefined;
+            const runtimeContext: RuntimeExecutionContext = {
+                ...context,
+                ...(logId ? { toolExecutionId: logId } : {}),
+                reportActionReceipt: (value) => {
+                    receipt = value;
+                    context.reportActionReceipt?.(value);
+                },
+            };
 
             try {
                 if (spec.run_mode === 'sandbox') {
@@ -501,6 +511,7 @@ export async function executeToolCall(args: {
                     const relativeToolPath = normalizeRelativePath(packTool.script_relative_path, 'relative_tool_path');
                     const workspaceMount = resolveSandboxWorkspaceMount(spacePolicy.workspace_path);
 
+                    onStart?.();
                     const sandboxResult = await runPackToolViaSandboxd({
                         tool_name: packTool.id,
                         project_root: projectRoot,
@@ -531,7 +542,7 @@ export async function executeToolCall(args: {
                 }
 
                 const metaResult = metaHandler
-                    ? await metaHandler(toolName, normalizedToolArgs, runtimeContext, handlers)
+                    ? await metaHandler(toolName, normalizedToolArgs, runtimeContext, handlers, onStart)
                     : null;
                 let result: string;
 
@@ -549,10 +560,17 @@ export async function executeToolCall(args: {
                         });
                     }
 
+                    onStart?.();
                     result = await handler(normalizedToolArgs, runtimeContext);
                 }
 
-                return finish(logId, { status: 'success', result });
+                return finish(logId, {
+                    status: 'success',
+                    result,
+                    ...(receipt
+                        ? { audit: { action_receipt: receipt }, event: { action_completed: receipt.completed } }
+                        : {}),
+                });
             } catch (error: any) {
                 recordToolOutcome({
                     logId,

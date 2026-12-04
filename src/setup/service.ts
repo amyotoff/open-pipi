@@ -5,6 +5,7 @@ import {
     SetupStoredConfig,
     updateSetupConfig,
 } from './config-store';
+import { buildSetupModelPatch, readSetupModels, SetupModelError, type SetupModelStatus } from './models';
 import { acquireProcessLock, ProcessLock, ProcessLockError } from './process-lock';
 import { RuntimeLifecycleError, type BackgroundSupport, type RuntimeController, type RuntimeStatus } from './runtime';
 import {
@@ -69,6 +70,7 @@ export type SetupSafeStatus = {
         validated: boolean;
         error?: string;
     };
+    models?: SetupModelStatus;
     telegram: {
         status: SetupConnectionStatus;
         configured: boolean;
@@ -123,6 +125,7 @@ export type SetupServiceOptions = {
 export interface SetupService {
     status(options?: { includeEphemeral?: boolean }): Promise<SetupSafeStatus>;
     setMetadata(input: { language?: string; timezone?: string; profile?: SetupProfileCard }): Promise<SetupSafeStatus>;
+    setModels(input: unknown): Promise<SetupSafeStatus>;
     beginOpenRouterOAuth(callbackBaseUrl: string): Promise<{ authorizationUrl: string }>;
     completeOpenRouterOAuth(state: string, code: string): Promise<SetupSafeStatus>;
     setManualOpenRouterKey(apiKey: string): Promise<SetupSafeStatus>;
@@ -140,6 +143,19 @@ const PAIRING_TTL_MS = 10 * 60 * 1000;
 
 function trimmed(value: string | undefined): string {
     return value?.trim() || '';
+}
+
+function usesOpenRouterText(env: NodeJS.ProcessEnv): boolean {
+    return (trimmed(env.LLM_PROVIDER).toLowerCase() || 'openrouter') === 'openrouter';
+}
+
+function usesOpenRouterTools(env: NodeJS.ProcessEnv): boolean {
+    return trimmed(env.LLM_TOOLS_PROVIDER).toLowerCase() === 'openrouter';
+}
+
+function openRouterModels(env: NodeJS.ProcessEnv): { model: string; toolsModel: string } {
+    const model = trimmed(env.LLM_EXECUTOR_MODEL) || DEFAULT_OPENROUTER_MODEL;
+    return { model, toolsModel: trimmed(env.LLM_TOOLS_MODEL) || model };
 }
 
 function safeError(error: unknown, target: SetupSafeError['target']): SetupSafeError {
@@ -356,8 +372,7 @@ class SetupServiceImpl implements SetupService {
 
     private async probeAi(effective: NodeJS.ProcessEnv): Promise<void> {
         const key = trimmed(effective.OPENROUTER_API_KEY);
-        const provider = trimmed(effective.LLM_PROVIDER) || 'openrouter';
-        if (!key || provider !== 'openrouter') {
+        if (!key || !usesOpenRouterText(effective)) {
             this.aiStatus = 'missing';
             this.aiError = undefined;
             return;
@@ -365,11 +380,7 @@ class SetupServiceImpl implements SetupService {
 
         this.aiStatus = 'checking';
         try {
-            await validateOpenRouterConnection(
-                { apiKey: key, model: trimmed(effective.LLM_EXECUTOR_MODEL) || DEFAULT_OPENROUTER_MODEL },
-                { fetch: this.options.fetch }
-            );
-            if (trimmed(effective.LLM_TOOLS_PROVIDER) !== 'openrouter') {
+            if (!usesOpenRouterTools(effective)) {
                 throw new SetupServiceError(
                     'provider_route_conflict',
                     'PiPi tools are configured to use a different AI connection.',
@@ -378,6 +389,10 @@ class SetupServiceImpl implements SetupService {
                     false
                 );
             }
+            await validateOpenRouterConnection(
+                { apiKey: key, ...openRouterModels(effective) },
+                { fetch: this.options.fetch }
+            );
             this.aiStatus = 'ready';
             this.aiError = undefined;
         } catch (error) {
@@ -476,6 +491,12 @@ class SetupServiceImpl implements SetupService {
                       : 'ready';
         const model = trimmed(effective.LLM_EXECUTOR_MODEL) || DEFAULT_OPENROUTER_MODEL;
         const provider = trimmed(effective.LLM_PROVIDER) || 'openrouter';
+        let models: SetupModelStatus | undefined;
+        try {
+            models = readSetupModels(effective, this.options.operatorEnv || process.env);
+        } catch {
+            // Invalid operator model settings must not prevent the rest of setup from opening.
+        }
         const currentPack = extension.currentPack || trimmed(effective.BOOTSTRAP_PACK) || 'jeeves';
         const language = this.language || trimmed(extension.language);
         const timezone = trimmed(effective.TZ) || trimmed(extension.timezone);
@@ -519,6 +540,7 @@ class SetupServiceImpl implements SetupService {
                 validated: this.aiStatus === 'ready',
                 ...(this.aiError ? { error: this.aiError.message } : {}),
             },
+            ...(models ? { models } : {}),
             telegram: {
                 status: this.telegramStatus,
                 configured: telegramConfigured,
@@ -663,26 +685,82 @@ class SetupServiceImpl implements SetupService {
         });
     }
 
+    async setModels(input: unknown): Promise<SetupSafeStatus> {
+        return this.exclusive('ai', async () => {
+            await this.requireSetupOwnership();
+            const stored = this.readStored();
+            const effective = this.effective(stored);
+            let patch: SetupConfigPatch;
+            try {
+                patch = buildSetupModelPatch(input, effective, this.options.operatorEnv || process.env);
+            } catch (error) {
+                if (!(error instanceof SetupModelError)) throw error;
+                throw new SetupServiceError(
+                    error.code,
+                    error.message,
+                    error.code === 'environment_conflict'
+                        ? 'Change the operator environment and restart setup.'
+                        : 'Check the selected model and try again.',
+                    'ai',
+                    false
+                );
+            }
+            const { settings, unsetSettings } = patch;
+            if (!Object.keys(settings || {}).length && !unsetSettings?.length) {
+                return this.status({ includeEphemeral: true });
+            }
+
+            const nextSettings = { ...stored.settings, ...settings };
+            for (const key of unsetSettings || []) delete nextSettings[key];
+            const next = this.effective({ ...stored, settings: nextSettings });
+            const apiKey = trimmed(next.OPENROUTER_API_KEY);
+            const currentModels = openRouterModels(effective);
+            const nextModels = openRouterModels(next);
+            const changesMainRoute =
+                currentModels.model !== nextModels.model ||
+                currentModels.toolsModel !== nextModels.toolsModel ||
+                usesOpenRouterTools(effective) !== usesOpenRouterTools(next);
+            const validate =
+                changesMainRoute && Boolean(apiKey) && usesOpenRouterText(next) && usesOpenRouterTools(next);
+
+            if (validate) {
+                await validateOpenRouterConnection({ apiKey, ...nextModels }, { fetch: this.options.fetch });
+            }
+            this.updateStored({ settings, unsetSettings }, true);
+            if (validate) {
+                this.aiStatus = 'ready';
+                this.aiError = undefined;
+            }
+            return this.status({ includeEphemeral: true });
+        });
+    }
+
     private async storeOpenRouterKey(apiKey: string): Promise<void> {
+        apiKey = apiKey.trim();
+        const effective = this.effective();
+        const model =
+            (usesOpenRouterText(effective) && trimmed(effective.LLM_EXECUTOR_MODEL)) || DEFAULT_OPENROUTER_MODEL;
+        const toolsProvider = trimmed(effective.LLM_TOOLS_PROVIDER);
+        const toolsModel =
+            (usesOpenRouterTools(effective) && trimmed(effective.LLM_TOOLS_MODEL)) ||
+            (toolsProvider && !usesOpenRouterTools(effective) ? DEFAULT_OPENROUTER_MODEL : model);
         const settings = {
             LLM_PROVIDER: 'openrouter' as const,
-            LLM_EXECUTOR_MODEL: DEFAULT_OPENROUTER_MODEL,
+            LLM_EXECUTOR_MODEL: model,
             LLM_TOOLS_PROVIDER: 'openrouter' as const,
-            LLM_TOOLS_MODEL: DEFAULT_OPENROUTER_MODEL,
+            LLM_TOOLS_MODEL: toolsModel,
         };
         this.assertNoEnvironmentConflict({ OPENROUTER_API_KEY: apiKey, ...settings });
+        const wasReady = this.aiStatus === 'ready';
         this.aiStatus = 'checking';
         try {
-            await validateOpenRouterConnection(
-                { apiKey, model: DEFAULT_OPENROUTER_MODEL },
-                { fetch: this.options.fetch }
-            );
+            await validateOpenRouterConnection({ apiKey, model, toolsModel }, { fetch: this.options.fetch });
             this.updateStored({ settings, credentials: { OPENROUTER_API_KEY: apiKey } }, true);
             this.aiStatus = 'ready';
             this.aiError = undefined;
         } catch (error) {
-            this.aiStatus = 'error';
-            this.aiError = safeError(error, 'ai');
+            this.aiStatus = wasReady ? 'ready' : 'error';
+            this.aiError = wasReady ? undefined : safeError(error, 'ai');
             throw error;
         }
     }

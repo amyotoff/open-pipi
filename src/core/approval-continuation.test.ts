@@ -50,6 +50,7 @@ describe('approved tool continuation', () => {
             channelRef: 'home',
             allowedTools: ['home_assistant_control'],
             disabledTools: [],
+            reportActionReceipt: expect.any(Function),
         };
         expect(getRegisteredHandlersForContext).toHaveBeenCalledWith(restrictedContext);
         expect(executeToolCall).toHaveBeenCalledWith({

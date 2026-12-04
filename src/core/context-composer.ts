@@ -30,6 +30,7 @@ import { getGroundingContext } from './grounding-context';
 import { buildWikiContextBlock } from './brain-query';
 import { buildStateContextBlock } from './brain-state-context';
 import { logInfo } from '../utils/logging';
+import { getInitiativeExplanation } from './initiative-receipt';
 
 /**
  * Build a human-readable chat type label so the LLM always knows
@@ -386,9 +387,8 @@ Rules:
    - Use memory_recall and chat_search to mine existing conversation history.
 2. ASK SMART. If self-research fails, ask at most ONE focused clarifying question per interaction.
    Do not ask generic questions. Ask specific ones that unblock your work.
-3. RECORD EVERYTHING. Every useful fact you discover or are told — immediately save it via
-   memory_remember, resident_learn_habit, or grounding_add_override as appropriate.
-   Do not wait. Do not batch. Record inline.
+3. Record durable facts about people and the space inline with memory_remember, resident_learn_habit, or grounding_add_override.
+   Heartbeat settings already have a single home in ritual_configure. Save only a separately expressed preference about what to report as a space rule.
 4. ${hintsBlock}
 5. Do NOT announce onboarding mode, day numbers, knowledge density, thresholds, or fact quotas. Never say you need "N facts" to settle in.
 6. If someone asks whether you are settling in, answer briefly and naturally. Do not turn it into a questionnaire.`;
@@ -439,11 +439,15 @@ export interface ComposeConversationInput {
     senderId: string;
     channelRef?: string;
     messageLimit?: number;
+    scheduledPrompt?: string;
 }
 
 export function composeConversationContext(input: ComposeConversationInput): ConversationContext {
     const { spaceId, senderId, messageLimit = 40 } = input;
-    const recentMessages = filterOperationalHistory(getRecentMessagesForSpace(spaceId, messageLimit), senderId);
+    const recentMessages = filterOperationalHistory(
+        getRecentMessagesForSpace(spaceId, messageLimit),
+        input.scheduledPrompt ? '' : senderId
+    );
     const space = getSpace(spaceId);
     const assistantAgent = materializeAgentForSpace(spaceId);
     const systemPrompt = assistantAgent.system_prompt;
@@ -558,6 +562,11 @@ export function composeConversationContext(input: ComposeConversationInput): Con
             ? `\n[RESPONSE_CONTRACT]
 - Think and use tools as deeply as the work requires; keep the visible reply proportional.
 - Lead with the answer, decision, or completed outcome. Do not restate the request.
+- Use one relevant detail the person shared here when it changes the answer. A correction updates the plan immediately. A playful aside can match their joke; keep bad news, money and requests for consent plain.
+- For "come back with options", use followup_create and confirm the recorded condition. For "leave it for now", cancel the matching open follow-up; ask which one only if there are several plausible matches. A one-time reminder and a recurring routine have their own tools.
+- For "what do you do on your own?", use ritual_list and followup_list when available. Keep the numbered routines in the order returned, with one-off promises separate. Resolve "the fourth one" against the list the person actually saw.
+- Report the last verified stage. A prepared checkout, an accepted invitation and a completed purchase are different results. Attribute a third-party report to its source. When someone needs to sign in, pass them the trusted service's next step; keep verification codes out of chat.
+- Check that an authorized route exists before offering to relay a message. Permission for a single reply covers that exchange only. If the recipient is unreachable, offer a short draft the person can forward.
 - Default to at most 6 short lines, 3 bullets, and roughly 700 characters.
 - Expand only when the user explicitly asks for detail or when omitting detail would make the result unsafe or unusable.
 - Do not append generic offers such as "I can also..." or narrate routine internal work.
@@ -566,7 +575,7 @@ export function composeConversationContext(input: ComposeConversationInput): Con
 - Put long plans or evidence into an artifact and send only the takeaway plus the link.
 - For scheduled initiative, investigate actively before deciding. Silence is correct only after a genuine review finds nothing material to report.`
             : '',
-        `\n[ASSISTANT_PACK]\nPack: ${assistantAgent.id}\nPersona: ${assistantAgent.persona_id}\nCapabilities: ${assistantAgent.enabled_capabilities.join(', ')}`,
+        `\n[ASSISTANT_PACK]\nPack: ${assistantAgent.id}\nPersona: ${assistantAgent.persona_id}\nThe tools supplied for this turn are the capabilities currently available.`,
         assistantAgent.skills_doc ? `\n[SKILLS]\n${assistantAgent.skills_doc}` : '',
         groundingContext ? `\n${groundingContext}` : '',
         onboardingBlock,
@@ -590,6 +599,16 @@ export function composeConversationContext(input: ComposeConversationInput): Con
         `\n[HTML_ARTIFACTS]\nFor long or complex plans, research, reports, meeting notes, decision memos, or work breakdowns, prefer html_artifact_create and then reply with a short summary plus the returned link. Do not send a giant wall of text when an HTML artifact would be easier to read.`,
         privateContinuityBlock,
     ];
+
+    if (
+        input.scheduledPrompt ||
+        /(?:почему|зачем).{0,55}(?:написал|приш[её]л|проснул|сообщил)|(?:why|what prompted).{0,55}(?:message|post|write|wake|reach out)/i.test(
+            latestUserText
+        )
+    ) {
+        const initiative = getInitiativeExplanation(spaceId);
+        if (initiative) systemParts.push(`\n[LAST_SCHEDULED_INITIATIVE]\n${initiative}`);
+    }
 
     if (lastFailureReceipt) {
         const toolLines =
@@ -717,6 +736,7 @@ Linked artifacts: ${formatLinkList(activeProject.linked_artifacts)}`);
     const omittedMessages = startIndex;
 
     llmMessages.push(...trimmedHistory);
+    if (input.scheduledPrompt) llmMessages.push({ role: 'user', content: input.scheduledPrompt });
 
     logInfo('CONTEXT', 'window_prepared', {
         space_id: spaceId,

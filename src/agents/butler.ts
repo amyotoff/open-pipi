@@ -1,3 +1,4 @@
+import { cleanAssistantReply, isNoSendSentinel } from '../core/assistant-reply';
 import { buildTelegramSpaceId, getTask, logEvent, storeMessage } from '../db';
 import { processWithLLM, processWithVision } from '../core/llm';
 import { processWithOllama } from '../core/ollama';
@@ -8,77 +9,18 @@ import { logError, logInfo, summarizeError, summarizeText } from '../utils/loggi
 import { addSpanAttributes, addSpanEvent, recordActiveSpanException, withSpan } from '../observability';
 import { classifyMessageRoute } from '../core/local-triage';
 import type { MessageOptions } from '../channels/_types';
+import { beginForegroundTurn } from '../core/space-turns';
+import {
+    reactionInstructions,
+    readMessageReactionPreference,
+    readAcknowledgmentReaction,
+    stripReactionDirectives,
+    type IncomingReaction,
+} from '../core/message-reactions';
 
 /** An empty options object is noise; callers that pass nothing should pass nothing. */
 function messageOptions(options: MessageOptions): MessageOptions | undefined {
     return Object.keys(options).length > 0 ? options : undefined;
-}
-
-function isNoSendSentinel(text: string): boolean {
-    const meaningfulLines = text
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        // A malformed repeated sentinel used to reach addDailyBriefLink, which
-        // appended this operational note and made the noise even harder to
-        // recognize on the next turn.
-        .filter((line) => !/^brief:\s/i.test(line));
-
-    if (meaningfulLines.length === 0) return false;
-
-    return meaningfulLines.every((line) => {
-        const normalized = line
-            .replace(/^["'`]+|["'`.!?]+$/g, '')
-            .replace(/^\[\s*|\s*\]$/g, '')
-            .replace(/[\s-]+/g, '_')
-            .toUpperCase();
-
-        return normalized === 'NO_SEND';
-    });
-}
-
-const UNSOLICITED_TAIL_START =
-    /^(?:если\s+(?:(?:появятся|будут|возникнут)\s+(?:новые\s+)?(?:вводные|вопросы|задачи|изменения)|(?:что(?:-то)?\s+)?понадобится|нужно\s+будет)|могу\s+(?:также|ещ[её])|также\s+могу|я\s+на\s+связи|обращай(?:ся|тесь)|дай(?:те)?\s+знать|пиши(?:те)?\b|let\s+me\s+know|feel\s+free|i\s+can\s+also|i(?:'m|\s+am)\s+(?:here|available))/i;
-const GOOGLE_DOCS_TOPIC = /(?:google\s+docs?|google[-\s]?док(?:умент)?|гугл[-\s]?док(?:умент)?)/i;
-
-/**
- * Models like to append empty invitations to continue the conversation.
- * Removing only trailing paragraphs/sentences keeps useful conditional
- * instructions intact while preventing "if anything changes, I'm here" noise.
- */
-function stripUnsolicitedTail(text: string): string {
-    const blocks = text
-        .trim()
-        .split(/\n{2,}/)
-        .map((block) => block.trim())
-        .filter(Boolean);
-
-    while (blocks.length > 0 && UNSOLICITED_TAIL_START.test(blocks[blocks.length - 1])) {
-        blocks.pop();
-    }
-
-    if (blocks.length === 0) return '';
-
-    const lastIndex = blocks.length - 1;
-    blocks[lastIndex] = blocks[lastIndex]
-        .replace(
-            /(?:\s+)(если\s+(?:(?:появятся|будут|возникнут)\s+(?:новые\s+)?(?:вводные|вопросы|задачи|изменения)|(?:что(?:-то)?\s+)?понадобится|нужно\s+будет)[\s\S]*)$/i,
-            ''
-        )
-        .trim();
-
-    return blocks.filter(Boolean).join('\n\n').trim();
-}
-
-function stripUnsolicitedGoogleDocs(text: string, currentMessage: string): string {
-    if (GOOGLE_DOCS_TOPIC.test(currentMessage)) return text;
-
-    return text
-        .split(/\r?\n/)
-        .filter((line) => !GOOGLE_DOCS_TOPIC.test(line))
-        .join('\n')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
 }
 
 function addDailyBriefLink(input: { taskId?: string; spaceId: string; responseText: string }): {
@@ -121,6 +63,22 @@ function addDailyBriefLink(input: { taskId?: string; spaceId: string; responseTe
     };
 }
 
+export type ButlerOutcome = { status: 'queued' | 'no_send' } | { status: 'suppressed' | 'failed'; reason: string };
+
+type ButlerInput = {
+    channel?: string;
+    channelRef: string;
+    senderId: string;
+    text: string;
+    spaceId?: string;
+    taskId?: string;
+    suppressNoSend?: boolean;
+    correlationId?: string;
+    quietOnModelFailure?: boolean;
+    reaction?: IncomingReaction;
+    scheduledInitiative?: { deliveryKey: string; interrupted(): boolean };
+};
+
 /**
  * Legacy positional form. The leading argument used to be a Telegram context
  * and was never read — callers already pass null — so it is typed away rather
@@ -132,33 +90,15 @@ export async function handleButlerMessage(
     senderId: string,
     text: string,
     options?: { taskId?: string }
-): Promise<void>;
-export async function handleButlerMessage(input: {
-    channel?: string;
-    channelRef: string;
-    senderId: string;
-    text: string;
-    spaceId?: string;
-    taskId?: string;
-    suppressNoSend?: boolean;
-    correlationId?: string;
-}): Promise<void>;
+): Promise<ButlerOutcome>;
+export async function handleButlerMessage(input: ButlerInput): Promise<ButlerOutcome>;
 export async function handleButlerMessage(
-    arg1: null | {
-        channel?: string;
-        channelRef: string;
-        senderId: string;
-        text: string;
-        spaceId?: string;
-        taskId?: string;
-        suppressNoSend?: boolean;
-        correlationId?: string;
-    },
+    arg1: null | ButlerInput,
     chatId?: string,
     senderId?: string,
     text?: string,
     options?: { taskId?: string }
-) {
+): Promise<ButlerOutcome> {
     const input =
         typeof arg1 === 'object' && arg1 !== null && 'channelRef' in arg1
             ? {
@@ -169,6 +109,9 @@ export async function handleButlerMessage(
                   taskId: arg1.taskId,
                   suppressNoSend: arg1.suppressNoSend,
                   correlationId: arg1.correlationId,
+                  quietOnModelFailure: arg1.quietOnModelFailure,
+                  reaction: arg1.reaction,
+                  scheduledInitiative: arg1.scheduledInitiative,
                   spaceId:
                       arg1.spaceId ||
                       (arg1.channel === 'telegram' || !arg1.channel
@@ -183,10 +126,12 @@ export async function handleButlerMessage(
                   taskId: options?.taskId,
                   suppressNoSend: false,
                   correlationId: undefined,
+                  scheduledInitiative: undefined,
                   spaceId: buildTelegramSpaceId(chatId!),
               };
 
-    await withSpan(
+    const finishTurn = input.scheduledInitiative ? undefined : beginForegroundTurn(input.spaceId);
+    return withSpan(
         'assistant.butler.message',
         {
             attributes: {
@@ -198,8 +143,12 @@ export async function handleButlerMessage(
                 ...summarizeText(input.text),
             },
         },
-        async () => {
-            const routing = await classifyMessageRoute(input.text);
+        async (): Promise<ButlerOutcome> => {
+            const routing = input.scheduledInitiative
+                ? { route: 'complex', source: 'scheduled_initiative' }
+                : readMessageReactionPreference(input.text)
+                  ? { route: 'complex', source: 'reaction_preference' }
+                  : await classifyMessageRoute(input.text);
             const simple = routing.route === 'simple';
             const spaceId = input.spaceId;
             addSpanAttributes({ 'app.butler.simple': simple });
@@ -213,6 +162,8 @@ export async function handleButlerMessage(
             });
 
             let responseText: string;
+            let modelUnavailable: boolean | undefined;
+            const reaction = !input.taskId && !input.scheduledInitiative ? input.reaction : undefined;
 
             if (simple) {
                 const { llmMessages, systemPrompt } = composeConversationContext({
@@ -227,8 +178,14 @@ export async function handleButlerMessage(
                     .join('\n');
                 const prompt = history ? `${history}\nUser: ${input.text}` : input.text;
 
-                const result = await processWithOllama(prompt, systemPrompt);
+                const result = await processWithOllama(
+                    prompt,
+                    reaction && !reaction.requiresText
+                        ? `${systemPrompt}\n\n${reactionInstructions(true, false)}`
+                        : systemPrompt
+                );
                 responseText = result.text;
+                modelUnavailable = result.modelUnavailable;
                 addSpanAttributes({ 'app.butler.engine': result.fromOllama ? 'ollama' : 'llm_fallback' });
                 logEvent('triage', { simple: true, ollama: result.fromOllama, routing_source: routing.source });
                 logInfo('BUTLER', 'triage_complete', {
@@ -240,7 +197,12 @@ export async function handleButlerMessage(
                     spaceId,
                     senderId: input.senderId,
                     channelRef: input.channelRef,
+                    scheduledPrompt: input.scheduledInitiative ? input.text : undefined,
                 });
+                const progress = reaction && new AbortController();
+                if (reaction && llmMessages[0]?.role === 'system') {
+                    llmMessages[0].content += `\n\n${reactionInstructions(!reaction.requiresText, reaction.allowProgress)}`;
+                }
                 const response = await processWithLLM(llmMessages, {
                     chatId: input.channel === 'telegram' ? input.channelRef : undefined,
                     userId: input.senderId,
@@ -249,8 +211,26 @@ export async function handleButlerMessage(
                     channelRef: input.channelRef,
                     taskId: input.taskId,
                     turnId: input.correlationId,
-                });
+                    ...(reaction && progress
+                        ? {
+                              foregroundReaction: {
+                                  requiresText: reaction.requiresText,
+                                  ...(reaction.allowProgress
+                                      ? { onLongToolStart: () => void reaction.send('👀', progress.signal) }
+                                      : {}),
+                              },
+                          }
+                        : {}),
+                    ...(input.scheduledInitiative ? { scheduledInitiative: input.scheduledInitiative } : {}),
+                }).finally(() => progress?.abort());
+                if (response.suppressed || input.scheduledInitiative?.interrupted()) {
+                    return { status: 'suppressed', reason: 'foreground-turn' };
+                }
+                if (input.taskId && response.failure) {
+                    return { status: 'failed', reason: response.failure };
+                }
                 responseText = response.text;
+                modelUnavailable = response.modelUnavailable;
                 addSpanAttributes({ 'app.butler.engine': 'llm' });
                 logEvent('triage', { simple: false, ollama: false, routing_source: routing.source });
                 logInfo('BUTLER', 'triage_complete', {
@@ -259,24 +239,40 @@ export async function handleButlerMessage(
                 });
             }
 
+            if (modelUnavailable && input.quietOnModelFailure && !input.taskId && !input.scheduledInitiative) {
+                return { status: 'no_send' };
+            }
+
+            const acknowledgment = reaction && !reaction.requiresText && readAcknowledgmentReaction(responseText);
+            if (acknowledgment && !isNoSendSentinel(acknowledgment.fallback)) {
+                if (await reaction.send(acknowledgment.emoji)) return { status: 'no_send' };
+                responseText = acknowledgment.fallback;
+            }
+            if (!input.scheduledInitiative) responseText = stripReactionDirectives(responseText);
             const unsanitizedResponseText = responseText;
-            responseText = stripUnsolicitedGoogleDocs(stripUnsolicitedTail(responseText), input.text);
+            responseText = cleanAssistantReply(responseText, input.text);
             if (!responseText && unsanitizedResponseText.trim()) {
                 addSpanEvent('assistant.butler.reply_suppressed', { reason: 'unsolicited_tail_or_topic' });
                 logInfo('BUTLER', 'reply_suppressed', {
                     task_id: input.taskId,
                     reason: 'unsolicited_tail_or_topic',
                 });
-                return;
+                return { status: 'suppressed', reason: 'unsolicited_tail_or_topic' };
             }
 
-            if ((input.taskId || input.suppressNoSend) && isNoSendSentinel(responseText)) {
+            if (
+                (input.taskId || input.suppressNoSend || (reaction && !reaction.requiresText)) &&
+                isNoSendSentinel(responseText)
+            ) {
                 addSpanEvent('assistant.butler.reply_suppressed', { reason: 'no_send_sentinel' });
                 logInfo('BUTLER', 'reply_suppressed', {
                     task_id: input.taskId,
                     reason: 'no_send_sentinel',
                 });
-                return;
+                return { status: 'no_send' };
+            }
+            if (input.scheduledInitiative?.interrupted()) {
+                return { status: 'suppressed', reason: 'foreground-turn' };
             }
 
             if (responseText) {
@@ -286,22 +282,35 @@ export async function handleButlerMessage(
                     responseText,
                 });
 
-                addSpanEvent('assistant.butler.reply_sent', {
+                addSpanEvent('assistant.butler.reply_prepared', {
                     response_chars: prepared.text.length,
                     ...(prepared.url ? { brief_url: prepared.url } : {}),
                 });
                 // Addressed to the space, so an answer reaches every surface the
                 // conversation is open on rather than only the one it came from.
-                await sendSpaceMessage(
+                const sendResult = await sendSpaceMessage(
                     spaceId,
                     prepared.text,
                     messageOptions({
                         ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+                        ...(input.scheduledInitiative ? { idempotencyKey: input.scheduledInitiative.deliveryKey } : {}),
                         ...(prepared.pin
                             ? { pin: true, unpinAfterHours: BRIEF_PIN_HOURS, pinDisableNotification: true }
                             : {}),
                     })
                 );
+
+                if (input.taskId) {
+                    if (!sendResult.success) return { status: 'failed', reason: sendResult.error || 'queue-rejected' };
+                    if (!sendResult.messageId?.startsWith('outbox:')) {
+                        return { status: 'suppressed', reason: 'no-outbound-entry' };
+                    }
+                }
+                if (input.scheduledInitiative) {
+                    // The durable outbox and the heartbeat receipt are the source
+                    // for scheduled messages, including the user-facing explanation.
+                    return { status: 'queued' };
+                }
 
                 if (prepared.filePath) {
                     const fileResult = await sendSpaceFile(spaceId, prepared.filePath, {
@@ -328,9 +337,13 @@ export async function handleButlerMessage(
                     timestamp: new Date().toISOString(),
                     is_bot: 1,
                 });
+                return sendResult.success
+                    ? { status: 'queued' }
+                    : { status: 'failed', reason: sendResult.error || 'queue-rejected' };
             }
+            return { status: 'suppressed', reason: 'empty-response' };
         }
-    );
+    ).finally(finishTurn);
 }
 
 export interface ButlerPhotoInput {
@@ -349,6 +362,7 @@ export interface ButlerPhotoInput {
 }
 
 export async function handleButlerPhoto(input: ButlerPhotoInput) {
+    const finishTurn = beginForegroundTurn(input.spaceId);
     await withSpan(
         'assistant.butler.photo',
         {
@@ -380,7 +394,9 @@ export async function handleButlerPhoto(input: ButlerPhotoInput) {
                 );
 
                 if (visionResponse.text) {
-                    addSpanEvent('assistant.butler.photo_reply_sent', { response_chars: visionResponse.text.length });
+                    addSpanEvent('assistant.butler.photo_reply_sent', {
+                        response_chars: visionResponse.text.length,
+                    });
                     await sendSpaceMessage(
                         input.spaceId,
                         visionResponse.text,
@@ -406,5 +422,5 @@ export async function handleButlerPhoto(input: ButlerPhotoInput) {
                 await sendSpaceMessage(input.spaceId, 'Не удалось обработать фото. Попробуй ещё раз.');
             }
         }
-    );
+    ).finally(finishTurn);
 }

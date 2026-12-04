@@ -14,6 +14,7 @@ async function loadLlm(options?: {
     backingToolNames?: string[];
     toolResults?: Record<string, string>;
     toolReceipts?: Record<string, ActionReceipt>;
+    receiptPolicy?: { retryTarget?: (args: Record<string, unknown>) => string };
     dailyCost?: number;
 }) {
     vi.resetModules();
@@ -95,6 +96,7 @@ async function loadLlm(options?: {
     vi.doMock('../skills/_registry', () => ({
         getRegisteredToolsForContext: vi.fn(() => options?.registeredTools || []),
         getRegisteredHandlersForContext: vi.fn(() => ({})),
+        getActionReceiptPolicyForTool: vi.fn(() => options?.receiptPolicy),
     }));
     vi.doMock('./llm-gateway', () => ({
         generateLLM: async (request: any) => {
@@ -134,6 +136,156 @@ async function loadLlm(options?: {
 afterEach(() => {
     vi.restoreAllMocks();
     vi.resetModules();
+});
+
+describe('core/llm initiative and grounding', () => {
+    it.each([
+        {
+            outcome: 'a saved reaction preference',
+            subject: 'Message reactions',
+            content: 'off',
+            toolResult:
+                '[TOOL_RESULT] Grounding override #42 is active for telegram:chat-1: rule / Message reactions -> off',
+            draft: 'Запомнил: в этом чате больше не буду ставить реакции.',
+            expected: 'Запомнил: в этом чате больше не буду ставить реакции.',
+        },
+        {
+            outcome: 'a saved style preference that contains failure words',
+            subject: 'Conversation style',
+            content: 'Extra acknowledgments are disabled.',
+            toolResult:
+                '[TOOL_RESULT] Grounding override #42 is active for telegram:chat-1: rule / Conversation style -> Extra acknowledgments are disabled.',
+            draft: 'Обновил настройку: буду отвечать без лишних подтверждений.',
+            expected: 'Обновил настройку: буду отвечать без лишних подтверждений.',
+        },
+        {
+            outcome: 'a rejected override',
+            subject: 'Message reactions',
+            content: 'off',
+            toolResult: '[TOOL_RESULT] You do not have permission to change grounding in this space.',
+            draft: 'Запомнил: в этом чате больше не буду ставить реакции.',
+            expected: 'Не выполнил: в этом ходе не было успешного инструмента, изменяющего данные.',
+        },
+    ])('guards a natural confirmation after $outcome', async ({ subject, content, toolResult, draft, expected }) => {
+        const name = 'grounding_add_override';
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({ toolCalls: [{ name, args: { kind: 'rule', subject, content } }] })
+            .mockResolvedValueOnce({ text: draft });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name }],
+            toolResults: { [name]: toolResult },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Запомни моё предпочтение.' }], {
+            userId: '111',
+            spaceId: 'telegram:chat-1',
+            allowedTools: [name],
+        });
+
+        expect(result.text).toBe(expected);
+    });
+
+    it('keeps ritual settings out of a mixed grounding rule across tool batches in one turn', async () => {
+        const behavior = 'На плановых проверках отмечай только новые сигналы и спрашивай, если нужно моё решение.';
+        const mixed = `Сегодня, 2026-12-03, проверь в 23:22 на модели gpt-6-sol. ${behavior}`;
+        const grounding = {
+            name: 'grounding_add_override',
+            args: { kind: 'rule', subject: 'Инициатива', content: mixed },
+        };
+        const configure = {
+            id: 'configure',
+            name: 'ritual_configure',
+            args: {
+                ritual_key: 'initiative',
+                override: { until_date: '2026-12-03', times_local: ['23:22'] },
+                heartbeat_model: { provider: 'openai', model: 'gpt-6-sol' },
+            },
+        };
+        const behaviorOnly = { ...grounding, args: { ...grounding.args, content: behavior } };
+        const meeting = {
+            ...grounding,
+            args: { ...grounding.args, subject: 'Встреча', content: 'Встреча с Марией 2026-12-03 в 23:22.' },
+        };
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({
+                toolCalls: [{ ...grounding, id: 'mixed-in-batch' }, configure, { ...meeting, id: 'meeting-today' }],
+            })
+            .mockResolvedValueOnce({
+                toolCalls: [
+                    { ...grounding, id: 'mixed-retry' },
+                    {
+                        ...grounding,
+                        id: 'model-in-rule',
+                        args: {
+                            kind: 'rule',
+                            subject: 'Heartbeat notifications',
+                            content: `Используй gpt-6-sol. ${behavior}`,
+                        },
+                    },
+                ],
+            })
+            .mockResolvedValueOnce({ toolCalls: [{ ...behaviorOnly, id: 'behavior-only' }] })
+            .mockResolvedValueOnce({ text: 'Принято.' })
+            .mockResolvedValueOnce({ toolCalls: [{ ...meeting, id: 'meeting' }] })
+            .mockResolvedValueOnce({ text: 'Записал встречу.' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name: grounding.name }, { name: configure.name }],
+            toolResults: {
+                ritual_configure: '[TOOL_RESULT] Initiative schedule and model updated.',
+                grounding_add_override:
+                    '[TOOL_RESULT] Grounding override #1 is active for telegram:chat-1: rule / Preferences',
+            },
+        });
+        const context = { userId: '111', spaceId: 'telegram:chat-1' };
+        const earlierTurn = { role: 'user' as const, content: `${mixed} Отдельно запомни: ${meeting.args.content}` };
+
+        await mod.processWithLLM([earlierTurn], context);
+
+        const executed = () =>
+            mod.executeToolCall.mock.calls.map(([call]) => ({ name: call.toolName, args: call.toolArgs }));
+        expect(executed()).toEqual([
+            { name: configure.name, args: configure.args },
+            { name: meeting.name, args: meeting.args },
+            { name: behaviorOnly.name, args: behaviorOnly.args },
+        ]);
+        const toolMessages = generateLLM.mock.calls[3][0].messages.filter(
+            (message: { role: string }) => message.role === 'tool'
+        );
+        expect(toolMessages).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    toolCallId: 'mixed-in-batch',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+                expect.objectContaining({
+                    toolCallId: 'mixed-retry',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+                expect.objectContaining({
+                    toolCallId: 'model-in-rule',
+                    content: expect.stringContaining('[TOOL_ERROR]'),
+                }),
+            ])
+        );
+
+        await mod.processWithLLM(
+            [
+                earlierTurn,
+                { role: 'assistant', content: 'Принято.' },
+                { role: 'user', content: `Запомни: ${meeting.args.content}` },
+            ],
+            context
+        );
+
+        expect(mod.executeToolCall).toHaveBeenCalledTimes(4);
+        expect(executed().at(-1)).toEqual({ name: meeting.name, args: meeting.args });
+    });
 });
 
 describe('core/llm advisor strategy', () => {
@@ -268,7 +420,7 @@ describe('core/llm advisor strategy', () => {
                 reminder_set: '[TOOL_RESULT] Reminder set (ID: 42) for 2026-07-30 15:00.',
             },
             toolReceipts: {
-                reminder_set: { action: 'reminder', status: 'created', id: '42', schedule: '2026-07-30 15:00.' },
+                reminder_set: { message: 'Reminder #42 set for 2026-07-30 15:00.', completed: true },
             },
         });
 
@@ -286,8 +438,32 @@ describe('core/llm advisor strategy', () => {
         );
     });
 
-    it('reports an accepted phone call with unknown outcome and suppresses a retry', async () => {
-        const call = { id: 'first', name: 'delegate_phone_call', args: { phone: '+391234567890' } };
+    it('confirms the saved trigger from the follow-up receipt instead of rejecting a real save', async () => {
+        const name = 'followup_create';
+        const saved = 'Вернусь с вариантами завтра в 09:00.';
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce({ toolCalls: [{ name, args: {} }] })
+            .mockResolvedValueOnce({ text: 'Записал: вернусь завтра с вариантами.' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name }],
+            receiptPolicy: {},
+            toolResults: { [name]: '[TOOL_RESULT] Follow-up saved.' },
+            toolReceipts: { [name]: { message: saved, completed: true } },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Завтра вернись с вариантами.' }], {
+            userId: '111',
+            allowedTools: [name],
+        });
+
+        expect(result.text).toBe(saved);
+    });
+
+    it('reports an uncertain outcome and suppresses a retry using a registered receipt policy', async () => {
+        const call = { id: 'first', name: 'test_external_action', args: { target: 'fixture' } };
         const usage = { inputTokens: 10, outputTokens: 10 };
         const generateLLM = vi
             .fn()
@@ -299,7 +475,15 @@ describe('core/llm advisor strategy', () => {
             generateLLM,
             registeredTools: [{ name: call.name }],
             toolResults: { [call.name]: '[TOOL_RESULT] Call result unknown.' },
-            toolReceipts: { [call.name]: { action: 'phone_call', status: 'result_unknown' } },
+            receiptPolicy: { retryTarget: (args) => String(args.target) },
+            toolReceipts: {
+                [call.name]: {
+                    message:
+                        'The provider accepted the request, but the result is unknown. The action was not retried.',
+                    completed: false,
+                    retryBlocked: true,
+                },
+            },
         });
         const result = await mod.processWithLLM([{ role: 'user', content: 'Call the restaurant.' }], {
             userId: '111',
@@ -308,7 +492,7 @@ describe('core/llm advisor strategy', () => {
 
         expect(mod.executeToolCall).toHaveBeenCalledTimes(1);
         expect(result.text).toBe(
-            'The provider accepted the call request, but the result is unknown. The call was not retried.'
+            'The provider accepted the request, but the result is unknown. The action was not retried.'
         );
     });
 
@@ -727,6 +911,47 @@ describe('core/llm tool-loop completion', () => {
 
         expect(mod.sendContextTyping).toHaveBeenCalledTimes(1);
         expect(mod.sendContextMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps scheduled long-running tools silent when the review chooses NO_SEND', async () => {
+        const generateLLM = vi
+            .fn()
+            .mockResolvedValueOnce(toolCall(1, 'web'))
+            .mockResolvedValueOnce({ toolCalls: [], text: '[NO_SEND]' });
+        const mod = await loadLlm({
+            advisorEnabled: false,
+            generateLLM,
+            registeredTools: [{ name: 'web' }],
+            toolResults: { web: '[TOOL_RESULT] No material change.' },
+        });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Review the space.' }], {
+            userId: 'system_cron',
+            scheduledInitiative: { interrupted: () => false },
+        });
+
+        expect(result).toEqual({ text: '[NO_SEND]' });
+        expect(mod.executeToolCall).toHaveBeenCalledTimes(1);
+        expect(mod.sendContextTyping).not.toHaveBeenCalled();
+    });
+
+    it('does not retry the provider after an interrupted scheduled request fails', async () => {
+        let interrupted = false;
+        const generateLLM = vi.fn(async () => {
+            interrupted = true;
+            throw new Error('upstream request failed');
+        });
+        const mod = await loadLlm({ advisorEnabled: false, generateLLM, ollamaHealthy: true });
+
+        const result = await mod.processWithLLM([{ role: 'user', content: 'Review the space.' }], {
+            userId: 'system_cron',
+            scheduledInitiative: { interrupted: () => interrupted },
+        });
+
+        expect(result).toEqual({ text: '', suppressed: 'foreground-turn' });
+        expect(generateLLM).toHaveBeenCalledTimes(1);
+        expect(mod.executeToolCall).not.toHaveBeenCalled();
+        expect(mod.sendContextTyping).not.toHaveBeenCalled();
     });
 
     it('emits each daily cost warning tier at most once per process day', async () => {

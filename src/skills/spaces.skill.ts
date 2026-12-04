@@ -271,6 +271,12 @@ ${participantLines}`;
 
             updateSpacePolicy(access.spaceId, patch);
             const resolved = resolveSpacePolicy(access.spaceId);
+            if (previous.tasks !== resolved.tasks) {
+                const { ensureDefaultAssistantTasksForSpace, rescheduleInitiativeForSpace } =
+                    await import('../core/tasks');
+                if (resolved.tasks) ensureDefaultAssistantTasksForSpace(access.spaceId);
+                rescheduleInitiativeForSpace(access.spaceId);
+            }
             const allowedCapabilities = resolveAllowedCapabilities(resolved);
             const changes = Object.keys(patch).map((key) => {
                 const previousValue = (previous as any)[key];

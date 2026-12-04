@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeChannelRuntimeMock } from '../test-helpers/channel-runtime-mock';
+import type { ReviewDetails } from './initiative-receipt';
 
 const ORIGINAL_ENV = { ...process.env };
 
-async function loadTasksModule() {
+async function loadTasksModule(timeZone?: string) {
     vi.resetModules();
-    process.env = { ...ORIGINAL_ENV, DATA_DIR: `/tmp/open-pipi-tasks-${Date.now()}` };
+    process.env = {
+        ...ORIGINAL_ENV,
+        ...(timeZone ? { TZ: timeZone } : {}),
+        DATA_DIR: `/tmp/open-pipi-tasks-${Date.now()}`,
+    };
 
-    const handleButlerMessage = vi.fn(async () => undefined);
+    const handleButlerMessage = vi
+        .fn<typeof import('../agents/butler').handleButlerMessage>()
+        .mockResolvedValue({ status: 'no_send' });
     const sendMessageToChat = vi.fn(async () => undefined);
 
     vi.doMock('../agents/butler', () => ({ handleButlerMessage }));
@@ -26,21 +33,370 @@ async function loadTasksModule() {
     return { db, tasks, mocks: { handleButlerMessage, sendMessageToChat } };
 }
 
+function getInitiativeReviews(db: typeof import('../db'), spaceId: string): ReviewDetails[] {
+    const rows = db
+        .getDb()
+        .prepare(
+            "SELECT details_json FROM timeline_events WHERE space_id = ? AND type = 'heartbeat.review' ORDER BY happened_at"
+        )
+        .all(spaceId) as { details_json: string }[];
+    return rows.map(({ details_json }) => JSON.parse(details_json) as ReviewDetails);
+}
+
 beforeEach(() => {
     process.env = { ...ORIGINAL_ENV };
 });
 
 afterEach(async () => {
+    vi.useRealTimers();
     try {
         const db = await import('../db');
         db.closeDatabase();
     } catch {}
     process.env = { ...ORIGINAL_ENV };
+    vi.doUnmock('./llm-gateway');
     vi.restoreAllMocks();
     vi.resetModules();
 });
 
 describe('core/tasks', () => {
+    it('schedules twelve temporary reviews and resumes the local ordinary rhythm after a restart', async () => {
+        const model = vi.fn<typeof import('./llm-gateway').generateLLM>();
+        model.mockResolvedValue({
+            text: '',
+            toolCalls: [
+                {
+                    id: 'monday-choice',
+                    name: 'propose_heartbeat_step',
+                    args: { type: 'FINISH', signalRef: 'message:monday-estimate', reason: 'The review is complete.' },
+                },
+            ],
+            message: { role: 'assistant', content: '' },
+            sources: [],
+            usage: { inputTokens: 0, outputTokens: 0 },
+        });
+        vi.doMock('./llm-gateway', () => ({ generateLLM: model }));
+        const { db, tasks, mocks } = await loadTasksModule();
+        const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
+        process.env.LLM_HEARTBEAT_PROVIDER = 'openrouter';
+        process.env.LLM_HEARTBEAT_MODEL = 'google/gemini-2.5-flash';
+        process.env.LLM_HEARTBEAT_PROTOCOL = 'chat';
+        process.env.OPENROUTER_API_KEY = 'fixture-key';
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-04T07:55:00Z'));
+        const work = db.ensureTelegramSpace('rhythm-work', 'group', 'Work');
+        const family = db.ensureTelegramSpace('rhythm-family', 'group', 'Family');
+        db.updateSpaceAssistantPack(work.id, 'office');
+        db.updateSpacePolicy(work.id, { timezone: 'Europe/Rome' });
+        db.updateSpacePolicy(family.id, { timezone: 'America/New_York' });
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+
+        const ordinary = configureRitualForSpace(work.id, 'initiative', { base_times_local: ['09:00', '17:00'] });
+        expect(ordinary.initiative_schedule).toContain('09:00, 17:00 on mon, tue, wed, thu, fri');
+        const temporary = configureRitualForSpace(work.id, 'initiative', {
+            override: { hourly_start_local: '09:00', hourly_end_local: '20:00', until_date: '2026-12-04' },
+        });
+        expect(temporary.initiative_schedule).toContain('through 2026-12-04 (inclusive)');
+        expect(temporary.initiative_schedule).toMatch(/First review back on the ordinary rhythm: .*7 Dec 2026.*09:00/);
+        await vi.advanceTimersByTimeAsync(12 * 60 * 60 * 1000);
+        const workReviews = getInitiativeReviews(db, work.id);
+        const familyReviews = getInitiativeReviews(db, family.id);
+        const hourlySlots = Array.from({ length: 12 }, (_, index) => index + 8);
+        expect(workReviews.map(({ slot, outcome, rule, timeZone }) => ({ slot, outcome, rule, timeZone }))).toEqual(
+            hourlySlots.map((hour) => ({
+                slot: `2026-12-04T${String(hour).padStart(2, '0')}:00:00.000Z`,
+                outcome: 'skipped:unchanged',
+                rule: expect.stringMatching(
+                    /^Temporary rhythm: 09:00, .*20:00 on .* through 2026-12-04 \(inclusive\)\.$/
+                ),
+                timeZone: 'Europe/Rome',
+            }))
+        );
+        expect(familyReviews).toEqual([
+            expect.objectContaining({
+                slot: '2026-12-04T15:30:00.000Z',
+                outcome: 'skipped:unchanged',
+                rule: 'Ordinary rhythm: 10:30 on mon, tue, wed, thu, fri.',
+                timeZone: 'America/New_York',
+            }),
+        ]);
+        expect(model).not.toHaveBeenCalled();
+
+        vi.setSystemTime(new Date('2026-12-07T07:59:00Z'));
+        db.storeMessage({
+            id: 'monday-estimate',
+            space_id: work.id,
+            channel_ref: work.external_ref,
+            sender_id: 'operator',
+            content: 'The new estimate exceeds the approved budget.',
+            timestamp: new Date().toISOString(),
+            is_bot: 0,
+        });
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+        const schedule = listRitualsForSpace(work.id).find(({ key }) => key === 'initiative')?.initiative_schedule;
+        expect(schedule).toMatch(/Next review: .*7 Dec 2026.*09:00.*ordinary rhythm/);
+        expect(schedule).not.toContain('Temporary rhythm:');
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(model).toHaveBeenCalledTimes(1);
+        const request = model.mock.calls[0][0];
+        expect(request.tools?.[0].name).toBe('propose_heartbeat_step');
+        expect(request.messages.at(-1)?.content).toContain('message:monday-estimate');
+        expect(
+            mocks.handleButlerMessage.mock.calls.some(([input]) => input.taskId?.endsWith(':daily_initiative'))
+        ).toBe(false);
+        expect(getInitiativeReviews(db, work.id)).toEqual([
+            ...workReviews,
+            expect.objectContaining({
+                slot: '2026-12-07T08:00:00.000Z',
+                outcome: 'finished',
+                reasonRef: 'message:monday-estimate',
+                rule: 'Ordinary rhythm: 09:00, 17:00 on mon, tue, wed, thu, fri.',
+                timeZone: 'Europe/Rome',
+            }),
+        ]);
+        expect(getInitiativeReviews(db, family.id)).toEqual(familyReviews);
+    });
+
+    it('replaces and cancels overrides while preserving initiative and space policy gates', async () => {
+        const { db, tasks, mocks } = await loadTasksModule();
+        const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-03T07:55:00Z'));
+        const room = db.ensureTelegramSpace('rhythm-replace', 'group', 'Work');
+        db.updateSpacePolicy(room.id, { timezone: 'Europe/Rome' });
+        const taskId = tasks.buildSeededTaskId(room.id, 'daily_initiative');
+
+        configureRitualForSpace(room.id, 'initiative', {
+            override: { times_local: ['09:00'], until_date: '2026-12-04' },
+        });
+        const replacement = configureRitualForSpace(room.id, 'initiative', {
+            override: { times_local: ['11:00'], until_date: '2026-12-04' },
+        });
+        expect(replacement.initiative_schedule).toMatch(/Next review: .*11:00.*temporary rhythm/);
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
+
+        const ordinary = configureRitualForSpace(room.id, 'initiative', { clear_override: true });
+        expect(ordinary.initiative_schedule).toMatch(/Next review: .*10:30.*ordinary rhythm/);
+        db.updateSpacePolicy(room.id, { channel_mode: 'off' });
+        await vi.advanceTimersByTimeAsync(90 * 60_000);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
+
+        db.updateSpacePolicy(room.id, { channel_mode: 'full' });
+        configureRitualForSpace(room.id, 'initiative', { enabled: false });
+        db.updateSpacePolicy(room.id, { tasks: false });
+        tasks.ensureDefaultAssistantTasksForSpace(room.id);
+        expect(listRitualsForSpace(room.id)).toHaveLength(0);
+        expect(() => configureRitualForSpace(room.id, 'initiative', { enabled: true })).toThrow('tasks are off');
+        db.updateSpacePolicy(room.id, { tasks: true });
+        tasks.ensureDefaultAssistantTasksForSpace(room.id);
+        expect(db.getTask(taskId)?.status).toBe('paused');
+        tasks.resumeAssistantTask(taskId);
+        const resumed = listRitualsForSpace(room.id).find(({ key }) => key === 'initiative');
+        expect(resumed?.initiative_schedule).toMatch(/Next review: .*4 Dec 2026.*10:30/);
+
+        db.updateSpacePolicy(room.id, { timezone: 'Asia/Tokyo' });
+        tasks.rescheduleInitiativeForSpace(room.id);
+        const relocated = listRitualsForSpace(room.id).find(({ key }) => key === 'initiative');
+        expect(relocated?.initiative_schedule).toMatch(/Next review: .*4 Dec 2026.*10:30.*Asia\/Tokyo/);
+        await vi.advanceTimersByTimeAsync(16 * 60 * 60_000);
+        expect(getInitiativeReviews(db, room.id)).toEqual([
+            expect.objectContaining({
+                slot: '2026-12-04T01:30:00.000Z',
+                outcome: 'skipped:unchanged',
+                timeZone: 'Asia/Tokyo',
+            }),
+        ]);
+        expect(mocks.handleButlerMessage.mock.calls.some(([input]) => input.taskId === taskId)).toBe(false);
+    });
+
+    it('leaves packs without initiative on their existing schedules', async () => {
+        const { db, tasks } = await loadTasksModule();
+        const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
+        const room = db.ensureTelegramSpace('rhythm-reporter', 'group', 'Reporter');
+        db.updateSpaceAssistantPack(room.id, 'reporter');
+        tasks.ensureDefaultAssistantTasksForSpace(room.id);
+
+        expect(tasks.registerScheduledTasks()).toBeGreaterThan(0);
+        expect(listRitualsForSpace(room.id).map(({ key }) => key)).not.toContain('initiative');
+        expect(() => configureRitualForSpace(room.id, 'initiative', { base_times_local: ['09:00'] })).toThrow(
+            'Initiative is not available'
+        );
+        expect(db.getTask(tasks.buildSeededTaskId(room.id, 'daily_initiative'))).toBeUndefined();
+    });
+
+    it('uses the real tool executor with only the requested ritual arguments', async () => {
+        const { db, tasks, mocks } = await loadTasksModule();
+        const { runChannelTelegramCommand } = await import('../channels/operator-commands');
+        const { getRegisteredHandlers } = await import('../skills/_registry');
+        const { executeToolCall } = await import('./tool-executor');
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-03T08:00:00Z'));
+        const room = db.ensureTelegramSpace('rhythm-tool', 'group', 'Tool test');
+        db.updateSpacePolicy(room.id, { timezone: 'Europe/Rome' });
+        db.ensureSpaceMembership(room.id, '9001', 'owner');
+        const context = {
+            channel: 'telegram',
+            channelRef: room.external_ref,
+            chatId: room.external_ref,
+            spaceId: room.id,
+            userId: '9001',
+        };
+        const run = (toolArgs: Record<string, unknown>, toolName = 'ritual_configure') =>
+            executeToolCall({ toolName, toolArgs, context, handlers: getRegisteredHandlers() });
+
+        expect(await run({ ritual_key: 'morning', time_local: '08:30' })).toContain('08:30');
+        expect(await run({ ritual_key: 'initiative', base_times_local: ['09:00', '17:00'] })).toContain(
+            '09:00, 17:00 on mon, tue, wed, thu, fri'
+        );
+        expect(
+            await run({
+                ritual_key: 'initiative',
+                override: {
+                    hourly_start_local: '09:00',
+                    hourly_end_local: '20:00',
+                    until_date: '2026-12-04',
+                },
+            })
+        ).toContain('19:00, 20:00');
+        expect(
+            await run({
+                ritual_key: 'initiative',
+                override: { times_local: ['18:00'], until_date: '2026-12-04' },
+            })
+        ).toContain('Temporary rhythm: 18:00 on mon, tue, wed, thu, fri, sat, sun');
+        expect(await run({ ritual_key: 'initiative', clear_override: true })).not.toContain('Temporary rhythm:');
+        expect(await run({ ritual_key: 'initiative', enabled: false })).toContain('Status: paused');
+        expect(await run({ ritual_key: 'initiative', enabled: true })).toContain('Status: active');
+        const listed = await run({}, 'ritual_list');
+        expect(listed).toContain('09:00, 17:00');
+        expect(listed).not.toContain('Temporary rhythm:');
+
+        const setMode = (mode: string) =>
+            runChannelTelegramCommand({
+                chatId: context.chatId,
+                chatType: 'group',
+                userId: context.userId,
+                text: `/channel mode ${mode}`,
+            });
+        const taskId = tasks.buildSeededTaskId(room.id, 'daily_initiative');
+        for (const mode of ['inbox', 'notify_only', 'off']) {
+            expect(await setMode(mode)).toContain(`now "${mode}"`);
+            const unavailable = await run({}, 'ritual_list');
+            expect(unavailable).toContain(`Next review: none in ${mode} mode`);
+            expect(unavailable).toContain('Status: unavailable');
+            expect(await run({ ritual_key: 'initiative' }, 'ritual_run_now')).toContain('requires full mode');
+            expect(await run({ task_id: taskId }, 'task_run_now')).toContain('requires full mode');
+        }
+        await vi.advanceTimersByTimeAsync(8 * 60 * 60_000);
+        expect(db.getTaskRuns(taskId)).toHaveLength(0);
+        expect(mocks.handleButlerMessage).not.toHaveBeenCalled();
+
+        vi.setSystemTime(new Date('2026-12-04T07:59:00Z'));
+        expect(await setMode('full')).toContain('now "full"');
+        expect(await run({}, 'ritual_list')).toMatch(/Next review: .*4 Dec 2026.*09:00/);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(db.getTaskRuns(taskId).map((run) => run.result)).toEqual(['skipped:unchanged']);
+    });
+
+    it('extends initiative, skips selected routines for the space day, and keeps a digest topic scoped', async () => {
+        const { db, tasks, mocks } = await loadTasksModule('UTC');
+        const { getRegisteredHandlers } = await import('../skills/_registry');
+        const { executeToolCall } = await import('./tool-executor');
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-03T23:59:00Z'));
+        const room = db.ensureTelegramSpace('ritual-preferences', 'group', 'Routines');
+        db.updateSpacePolicy(room.id, { timezone: 'Europe/Rome' });
+        db.ensureSpaceMembership(room.id, '9001', 'owner');
+        db.ensureSpaceMembership(room.id, '9002', 'member');
+        const context = { channel: 'telegram', channelRef: room.external_ref, spaceId: room.id, userId: '9001' };
+        const run = (toolName: string, toolArgs: Record<string, unknown> = {}, userId = context.userId) =>
+            executeToolCall({ toolName, toolArgs, context: { ...context, userId }, handlers: getRegisteredHandlers() });
+        const configure = (ritual_key: string, args: Record<string, unknown>, userId?: string) =>
+            run('ritual_configure', { ritual_key, ...args }, userId);
+
+        await configure('morning', { time_local: '00:01' });
+        await configure('evening', { time_local: '00:01' });
+        expect(await configure('initiative', { extend_override_days: 7 })).toContain('no active temporary rhythm');
+        await configure('initiative', {
+            override: { times_local: ['01:01'], weekdays: ['fri', 'sat'], until_date: '2026-12-04' },
+        });
+        const extended = await configure('initiative', { extend_override_days: 7 });
+        expect(extended).toContain('Temporary rhythm: 01:01 on fri, sat (Europe/Rome) through 2026-12-11');
+        expect(extended).toContain('Ordinary rhythm: 10:30 on mon, tue, wed, thu, fri');
+        expect(await configure('initiative', { skip_today: true })).toMatch(/Next review: .*5 Dec 2026.*01:01/);
+        expect(await configure('morning', { skip_today: true })).toContain('skipped on 2026-12-04 (Europe/Rome)');
+        expect(await configure('morning', { only_topic: 'финансы' }, '9002')).toContain('permission');
+        expect(await configure('morning', { only_topic: 'транспорт' })).toContain(
+            'Only topic for this digest: транспорт'
+        );
+
+        const listed = await run('ritual_list');
+        expect(listed).toMatch(/1\. Morning briefing \(morning\)/);
+        expect(listed).toMatch(/2\. Evening wrap-up \(evening\)/);
+        expect(listed).toMatch(/3\. Weekly reset \(weekly\)/);
+        expect(listed).toMatch(/4\. Daily self-directed work \(initiative\)/);
+        expect(listed).toContain('Schedule: daily at 00:01 (UTC)');
+        expect(listed).toContain('Sends a note when there is concrete, useful material');
+        expect(listed.match(/Only topic for this digest: транспорт/g)).toHaveLength(1);
+
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+        const promptsFor = (id: string) =>
+            mocks.handleButlerMessage.mock.calls.map(([input]) => input).filter(({ taskId }) => taskId?.endsWith(id));
+        expect(promptsFor(':briefing_morning')).toHaveLength(0);
+        expect(promptsFor(':wrapup_evening').map(({ text }) => text)).toHaveLength(1);
+        expect(getInitiativeReviews(db, room.id)).toHaveLength(0);
+
+        vi.setSystemTime(new Date('2026-12-04T23:59:00Z'));
+        tasks.ensureDefaultAssistantTasksForActiveSpaces();
+        tasks.registerScheduledTasks();
+        expect(await run('ritual_list')).not.toContain('Scheduled runs skipped');
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+        expect(promptsFor(':briefing_morning').map(({ text }) => text)).toEqual([
+            expect.stringContaining('report exclusively on this topic: "транспорт"'),
+        ]);
+        expect(promptsFor(':wrapup_evening').every(({ text }) => !text.includes('транспорт'))).toBe(true);
+        expect(getInitiativeReviews(db, room.id)).toEqual([
+            expect.objectContaining({ slot: '2026-12-05T00:01:00.000Z', rule: expect.stringContaining('2026-12-11') }),
+        ]);
+        expect(await configure('morning', { clear_only_topic: true })).not.toContain('Only topic');
+        expect(await run('ritual_list')).not.toContain('транспорт');
+    });
+
+    it('keeps the previous scheduler timezone for inherited hours until a space timezone or ordinary rhythm is set', async () => {
+        const { db, tasks } = await loadTasksModule('Europe/Rome');
+        const { configureRitualForSpace, listRitualsForSpace } = await import('./rituals');
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-12-03T08:00:00Z'));
+        const room = db.ensureTelegramSpace('rhythm-tz', 'group', 'Work');
+        tasks.ensureDefaultAssistantTasksForSpace(room.id);
+        const taskId = tasks.buildSeededTaskId(room.id, 'daily_initiative');
+
+        const inherited = listRitualsForSpace(room.id).find(({ key }) => key === 'initiative');
+        expect(inherited?.initiative_schedule).toMatch(/Next review: .*10:30.*Europe\/Rome/);
+        expect(inherited?.initiative_schedule).toContain('Setting ordinary hours or days will use UTC.');
+        expect(tasks.resolveInitiativeTaskSchedule(db.getTask(taskId)!).ordinaryTimeZone).toBe('Europe/Rome');
+
+        const temporary = configureRitualForSpace(room.id, 'initiative', {
+            override: { times_local: ['09:00'], until_date: '2026-12-03' },
+        });
+        expect(temporary.initiative_schedule).toMatch(/Next review: .*09:00.*UTC.*temporary rhythm/);
+        expect(temporary.initiative_schedule).toMatch(/First review back.*10:30.*Europe\/Rome/);
+        const restored = configureRitualForSpace(room.id, 'initiative', { clear_override: true });
+        expect(restored.initiative_schedule).toMatch(/Next review: .*10:30.*Europe\/Rome/);
+
+        db.updateSpacePolicy(room.id, { timezone: 'Asia/Tokyo' });
+        expect(tasks.resolveInitiativeTaskSchedule(db.getTask(taskId)!).ordinaryTimeZone).toBe('Asia/Tokyo');
+        db.updateSpacePolicy(room.id, { timezone: null });
+        const configured = configureRitualForSpace(room.id, 'initiative', { base_times_local: ['10:30'] });
+        expect(configured.initiative_schedule).toMatch(/Next review: .*10:30.*UTC/);
+        expect(configured.initiative_schedule).not.toContain('inherited schedule');
+    });
+
     it('seeds default assistant tasks for a telegram space', async () => {
         const { db, tasks } = await loadTasksModule();
 

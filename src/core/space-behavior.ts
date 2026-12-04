@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { getSpace } from '../db';
 import { DATA_DIR } from '../config';
+import { appVersion } from './app-version';
 import { loadInstallablePack, invalidatePackRootCache } from './pack-loader';
 import { invalidateGroundingRootCache, loadInstallableGroundingPack } from './grounding-loader';
 
@@ -16,10 +17,6 @@ export interface SpaceBehaviorSnapshotMeta {
 
 function nowIso(): string {
     return new Date().toISOString();
-}
-
-function appVersion(): string {
-    return process.env.npm_package_version || '2.5.0';
 }
 
 function encodeSpaceId(spaceId: string): string {

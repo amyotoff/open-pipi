@@ -1,11 +1,12 @@
 import { Type } from '../core/llm-types';
 import { SkillManifest } from './_types';
-import { searchMessages, searchRecollections } from '../db';
+import { readMessageContext, searchMessages, searchRecollections } from '../db';
 import { resolveSpaceIdFromExecutionContext, RuntimeExecutionContext } from '../core/runtime-context';
 
 type ExecutionContext = Partial<RuntimeExecutionContext>;
 
 function formatHistoryLine(hit: {
+    id: string;
     timestamp: string;
     space_title: string | null;
     channel_ref: string;
@@ -16,7 +17,7 @@ function formatHistoryLine(hit: {
     const where = hit.space_title || hit.channel_ref;
     const who = hit.sender_name || 'unknown';
     const snippet = hit.content.length > 180 ? `${hit.content.substring(0, 180)}...` : hit.content;
-    return `- [${when}] ${where} / ${who}: ${snippet}`;
+    return `- [${when}] ${where} / ${who} [id=${hit.id}]: ${snippet}`;
 }
 
 function formatRecollectionLine(hit: {
@@ -58,6 +59,11 @@ const skill: SkillManifest = {
                 type: Type.OBJECT,
                 properties: {
                     query: { type: Type.STRING, description: 'Plain text fragment to search for in prior messages.' },
+                    message_id: {
+                        type: Type.STRING,
+                        description:
+                            'Read a previous search hit and up to two messages on each side in the current space. Supply its exact id instead of query.',
+                    },
                     scope: {
                         type: Type.STRING,
                         description: 'Whether to search only the current space or all tracked spaces.',
@@ -70,14 +76,14 @@ const skill: SkillManifest = {
                     },
                     limit: { type: Type.INTEGER, description: 'Maximum results to return, default 6, max 12.' },
                 },
-                required: ['query'],
             },
         },
     ],
     handlers: {
         async chat_search(
             args: {
-                query: string;
+                query?: string;
+                message_id?: string;
                 scope?: 'current_space' | 'all_spaces';
                 mode?: 'messages' | 'recollections';
                 limit?: number;
@@ -87,6 +93,15 @@ const skill: SkillManifest = {
             if (!context) {
                 return '[TOOL_RESULT] Chat search requires an active chat context.';
             }
+
+            if (args.message_id) {
+                const current = resolveSpaceIdFromExecutionContext(context);
+                const window = current ? readMessageContext(current, args.message_id) : [];
+                return window.length
+                    ? `[TOOL_RESULT] Conversation around ${args.message_id} in the current space:\n${window.map(formatHistoryLine).join('\n')}`
+                    : '[TOOL_RESULT] No matching message in the current space.';
+            }
+            if (!args.query?.trim()) return '[TOOL_RESULT] Chat search requires a query or a message id.';
 
             const scopeId = args.scope === 'current_space' ? resolveSpaceIdFromExecutionContext(context) : undefined;
             if (args.scope === 'current_space' && !scopeId) {

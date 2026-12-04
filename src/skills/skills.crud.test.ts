@@ -872,7 +872,9 @@ describe('CRUD skills', () => {
 
             const { default: projectSkill } = await loadSkill<any>('./projects.skill');
             const { default: taskSkill } = await loadSkill<any>('./tasks.skill', () => {
-                vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+                vi.doMock('../agents/butler', () => ({
+                    handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })),
+                }));
                 vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
                 vi.doMock('../channels/runtime', () =>
                     makeChannelRuntimeMock({
@@ -1123,7 +1125,7 @@ describe('CRUD skills', () => {
         );
 
         const { default: skill } = await loadSkill<any>('./tasks.skill', () => {
-            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })) }));
             vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
             vi.doMock('../channels/runtime', () =>
                 makeChannelRuntimeMock({
@@ -1175,6 +1177,7 @@ describe('CRUD skills', () => {
     });
 
     it('rituals skill manages seeded day and week rituals for the current space', async () => {
+        seedResident(db, { tg_id: '333', display_name: 'Charlie', role: 'member' });
         db.prepare(
             `
             INSERT INTO spaces (id, kind, title, channel, external_ref, status, assistant_pack_id, policy_json, created_at, updated_at)
@@ -1215,7 +1218,7 @@ describe('CRUD skills', () => {
         );
 
         const { default: skill } = await loadSkill<any>('./rituals.skill', () => {
-            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => undefined) }));
+            vi.doMock('../agents/butler', () => ({ handleButlerMessage: vi.fn(async () => ({ status: 'no_send' })) }));
             vi.doMock('../channels/telegram', () => ({ sendMessageToChat: vi.fn(async () => undefined) }));
             vi.doMock('../channels/runtime', () =>
                 makeChannelRuntimeMock({
@@ -1226,8 +1229,52 @@ describe('CRUD skills', () => {
         });
         const { ensureDefaultAssistantTasksForSpace } = await import('../core/tasks');
         const context = { chatId: 'chat-1', userId: '111' };
+        const member = { ...context, userId: '333' };
+        db.prepare(
+            `INSERT INTO memberships (space_id, person_id, role, base_authority, reputation_delta, trust_flags_json, authority_note, created_at, updated_at)
+             VALUES (?, ?, 'member', 100, 0, ?, 'member', datetime('now'), datetime('now'))`
+        ).run('telegram:chat-1', member.userId, JSON.stringify({ can_assign_tasks: true, can_change_policies: false }));
 
         expect(await skill.handlers.ritual_list({}, context)).toContain('morning');
+        const initiativeChange = { ritual_key: 'initiative', base_times_local: ['09:00', '17:00'] };
+        expect(await skill.handlers.ritual_configure(initiativeChange, { ...context, userId: '222' })).toContain(
+            'do not have permission'
+        );
+        expect((await skill.handlers.ritual_list({}, context)) as string).not.toContain('09:00, 17:00');
+        expect(await skill.handlers.ritual_configure(initiativeChange, member)).toContain('09:00, 17:00');
+        process.env.OPENROUTER_API_KEY = 'ritual-test-key';
+        process.env.LLM_HEARTBEAT_PROVIDER = 'openrouter';
+        process.env.LLM_HEARTBEAT_MODEL = 'liquid/d1.3-ultra';
+        process.env.LLM_HEARTBEAT_PROTOCOL = 'decisions';
+        const presetChange = { ritual_key: 'initiative', heartbeat_preset: 'bison-31b' };
+        expect(await skill.handlers.ritual_configure(presetChange, { ...context, userId: '222' })).toContain(
+            'do not have permission'
+        );
+        expect(await skill.handlers.ritual_configure({ ...presetChange, ritual_key: 'morning' }, context)).toContain(
+            'only be set for the initiative ritual'
+        );
+        expect(await skill.handlers.ritual_configure(presetChange, context)).toContain(
+            'baseten/bison-1 via openrouter'
+        );
+        const ritualList = await skill.handlers.ritual_list({}, context);
+        expect(ritualList).toContain('decisions, space override');
+        expect(ritualList).toContain('09:00, 17:00');
+        for (const change of [
+            { heartbeat_preset: 'liquid-d1.3-ultra', base_times_local: ['06:00'] },
+            { heartbeat_model: { provider: 'openrouter', model: 'google/gemini-2.5-flash' } },
+            { clear_heartbeat_model: true },
+        ]) {
+            expect(await skill.handlers.ritual_configure({ ritual_key: 'initiative', ...change }, member)).toContain(
+                'do not have permission to change the heartbeat model'
+            );
+        }
+        const unchanged = await skill.handlers.ritual_list({}, member);
+        expect(unchanged).toContain('baseten/bison-1 via openrouter (decisions, space override)');
+        expect(unchanged).toContain('09:00, 17:00');
+        expect(
+            await skill.handlers.ritual_configure({ ritual_key: 'initiative', clear_heartbeat_model: true }, context)
+        ).toContain('liquid/d1.3-ultra via openrouter (decisions, global heartbeat default)');
+        expect(await skill.handlers.ritual_list({}, context)).toContain('09:00, 17:00');
         expect(
             await skill.handlers.ritual_configure(
                 {

@@ -33,7 +33,7 @@
     "brain": "Use notebook notes for working observations and wiki pages for curated team knowledge.",
     "family": "Use family_delegate when a bounded research subtask benefits from the Researcher role; pass a clear work contract and review the returned result.",
     "journal": "Use when the team needs a compact day-by-day chronology of what changed.",
-    "rituals": "Use when the team wants simple recurring morning, evening, or weekly rituals without dealing with raw cron.",
+    "rituals": "Use when the team wants a recurring ritual or asks to view or change the ordinary or temporary rhythm of independent reviews in this space.",
     "tasks": "Use for recurring coordination and scheduled team reminders.",
     "workflows": "Use to save concise follow-ups and operational artifacts into the workspace.",
     "html_artifacts": "Use for long team plans, research, meeting notes, decision memos, work breakdowns, and simple kanban boards that should be shared as a page.",

@@ -23,7 +23,10 @@ import { RuntimeExecutionContext } from './runtime-context';
 import { LLM_KEY_ENV } from './llm-config';
 import { CORE_TOOLBOX_TOOL_DECLARATIONS, handleCoreToolboxTool, isCorePrimitiveBackingTool } from './coretoolbox';
 import { executeToolCall } from './tool-executor';
+import { collectHeartbeatSettings, heartbeatMemoryError, type HeartbeatSettingValues } from './heartbeat-memory';
 import { formatActionReceipt, type ActionReceipt } from './action-receipt';
+import { isNoSendSentinel } from './assistant-reply';
+import { PROGRESS_REACTION, startsWithSocialReaction, stripReactionDirectives } from './message-reactions';
 import {
     addSpanAttributes,
     addSpanEvent,
@@ -33,7 +36,8 @@ import {
 } from '../observability';
 
 // Tools that take a long time and warrant a "working on it" heads-up
-const LONG_RUNNING_TOOLS = new Set(['groceries_search', 'browse_web', 'webrun_execute', 'web', 'family_delegate']);
+const LONG_RUNNING_TOOLS = new Set(['browse_web', 'webrun_execute', 'web', 'family_delegate']);
+const FOREGROUND_TURN_INTERRUPTED = new Error('Foreground turn interrupted scheduled initiative');
 
 const ADVISOR_TOOL_NAME = 'consult_advisor';
 const MAX_ADVISOR_CONTEXT_TURNS = 8;
@@ -212,11 +216,26 @@ function inferMutationKinds(toolName: string, toolArgs?: any): Set<string> {
             kinds.add(candidate.kind);
         }
     }
+    if (toolName === 'followup_create') {
+        kinds.add('save');
+        kinds.add('schedule');
+    }
+    if (toolName === 'followup_cancel') kinds.add('update');
+    if (toolName === 'grounding_add_override') {
+        kinds.add('save');
+        kinds.add('update');
+    }
 
     return kinds;
 }
 
-function isSuccessfulMutationResult(result: string): boolean {
+function isSuccessfulMutationResult(toolName: string, result: string): boolean {
+    if (toolName === 'grounding_add_override') {
+        // This handler returns the active record after the database upsert.
+        // Its user-authored content can legitimately contain words such as "disabled".
+        return /^\[TOOL_RESULT\] Grounding override #\d+ is active for /u.test(result);
+    }
+
     const normalized = result.replace(/\s+/g, ' ').trim();
     if (!normalized || TOOL_RESULT_FAILURE_PATTERN.test(normalized)) return false;
     if (/\b(?:cleared|updated|removed|deleted|cancelled|canceled)\s+0\b/i.test(normalized)) return false;
@@ -242,7 +261,7 @@ function truthfulNonExecutionMessage(latestUserMessage: string): string {
     return 'Not completed: no data-changing tool succeeded in this turn.';
 }
 
-function enforceExecutionIntegrity(
+export function enforceExecutionIntegrity(
     draft: string,
     latestUserMessage: string,
     successfulMutationKinds: Set<string>
@@ -282,7 +301,8 @@ async function handleMetaTool(
     callName: string,
     args: any,
     context?: RuntimeExecutionContext,
-    handlers?: Record<string, (args: any, context?: RuntimeExecutionContext) => Promise<string>>
+    handlers?: Record<string, (args: any, context?: RuntimeExecutionContext) => Promise<string>>,
+    onStart?: () => void
 ): Promise<string | null> {
     if (callName === 'list_skills') {
         const { getRegisteredCapabilitiesForContext } = await import('../skills/_registry');
@@ -311,7 +331,7 @@ async function handleMetaTool(
     }
 
     if (handlers) {
-        const coreResult = await handleCoreToolboxTool(callName, args, context, handlers);
+        const coreResult = await handleCoreToolboxTool(callName, args, context, handlers, onStart);
         if (coreResult !== null) {
             return coreResult;
         }
@@ -322,6 +342,10 @@ async function handleMetaTool(
 
 function tryOfflineFallback(_text: string): string | null {
     return null;
+}
+
+function isModelRateLimited(error?: { status?: number; message?: string } | null): boolean {
+    return error?.status === 429 || /\b(?:HTTP 429|429 Too Many Requests)\b/i.test(error?.message || '');
 }
 
 async function sendContextProgressSignal(context: RuntimeExecutionContext): Promise<void> {
@@ -348,8 +372,13 @@ function claimDailyCostNotice(tier: 'near_limit' | 'over_limit'): boolean {
 
 export async function processWithLLM(
     messages: LLMMessage[],
-    context: RuntimeExecutionContext
-): Promise<{ text: string }> {
+    {
+        foregroundReaction,
+        ...context
+    }: RuntimeExecutionContext & {
+        foregroundReaction?: { requiresText: boolean; onLongToolStart?(): void };
+    }
+): Promise<{ text: string; failure?: string; modelUnavailable?: true; suppressed?: 'foreground-turn' }> {
     const latestUserMessage = messages.filter((message) => message.role === 'user').pop()?.content || '';
     return await withSpan(
         'llm.process',
@@ -369,8 +398,12 @@ export async function processWithLLM(
             let finalProvider: string = LLM_PROVIDER;
             let finalModel = LLM_EXECUTOR_MODEL;
             let finalStatus = 'ok';
+            const checkForegroundTurn = () => {
+                if (context.scheduledInitiative?.interrupted()) throw FOREGROUND_TURN_INTERRUPTED;
+            };
 
             try {
+                checkForegroundTurn();
                 logInfo('LLM', 'request_started', {
                     message_count: messages.length,
                     ...summarizeText(latestUserMessage),
@@ -383,8 +416,11 @@ export async function processWithLLM(
                     addSpanAttributes({ 'app.llm.blocked': true, 'app.llm.block_reason': blocked });
                     logWarn('LLM', 'blocked_by_guard', { reason: blocked });
                     const offline = tryOfflineFallback(latestUserMessage);
-                    if (offline) return { text: offline };
-                    return { text: `LLM сейчас недоступен: ${blocked}` };
+                    if (offline && !context.scheduledInitiative) return { text: offline };
+                    return {
+                        text: `LLM сейчас недоступен: ${blocked}`,
+                        ...(context.scheduledInitiative ? { failure: blocked } : {}),
+                    };
                 }
 
                 const originalSystemInstruction = messages.find((m) => m.role === 'system')?.content;
@@ -404,7 +440,7 @@ export async function processWithLLM(
                     conversationHistory.push({ role: 'user', content: 'Start.' });
                 }
 
-                const { getRegisteredToolsForContext, getRegisteredHandlersForContext } =
+                const { getRegisteredToolsForContext, getRegisteredHandlersForContext, getActionReceiptPolicyForTool } =
                     await import('../skills/_registry');
                 const registeredSkillTools = getRegisteredToolsForContext(context);
                 const hasExplicitToolAllowlist = Array.isArray(context.allowedTools);
@@ -455,7 +491,8 @@ export async function processWithLLM(
                 };
 
                 const generate = async (request: LLMRequest, mode: 'executor' | 'advisor') => {
-                    return await withSpan(
+                    checkForegroundTurn();
+                    const result = await withSpan(
                         'llm.gateway.generate',
                         {
                             kind: SpanKind.CLIENT,
@@ -478,6 +515,8 @@ export async function processWithLLM(
                             return candidate;
                         }
                     );
+                    checkForegroundTurn();
+                    return result;
                 };
                 const callModel = async (
                     model: string,
@@ -553,10 +592,9 @@ export async function processWithLLM(
                         });
                         break;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         lastError = err;
-                        const isRateLimit = err.status === 429 || err.message?.includes('429');
-
-                        if (isRateLimit) {
+                        if (isModelRateLimited(err)) {
                             const delay = 2000 + Math.random() * 1000;
                             addSpanEvent('llm.rate_limited', {
                                 model: att.label,
@@ -577,6 +615,7 @@ export async function processWithLLM(
                 }
 
                 if (!response) {
+                    checkForegroundTurn();
                     logError('LLM', 'all_llm_attempts_exhausted', summarizeError(lastError));
                     reportLLMResult(false);
 
@@ -618,9 +657,11 @@ export async function processWithLLM(
                                 }
                             );
                             clearTimeout(timeout);
+                            checkForegroundTurn();
 
                             if (ollamaRes.ok) {
                                 const ollamaData = await ollamaRes.json();
+                                checkForegroundTurn();
                                 const ollamaText = ollamaData.response?.trim();
                                 if (ollamaText) {
                                     addSpanAttributes({ 'app.llm.provider': 'ollama', 'app.llm.model': OLLAMA_MODEL });
@@ -636,6 +677,7 @@ export async function processWithLLM(
                             }
                             logWarn('LLM', 'ollama_fallback_empty', { status: ollamaRes.status });
                         } catch (ollamaErr: any) {
+                            checkForegroundTurn();
                             logError('LLM', 'ollama_fallback_failed', summarizeError(ollamaErr));
                         }
                     }
@@ -643,15 +685,27 @@ export async function processWithLLM(
                     finalStatus = 'upstream_unavailable';
                     finalProvider = finalProvider === 'ollama' ? 'ollama' : executorProvider;
                     reportOperationalFailure('llm', lastError?.message || 'all LLM attempts exhausted');
+                    if (isModelRateLimited(lastError) && !context.taskId && !context.scheduledInitiative) {
+                        return {
+                            text: /[а-яё]/i.test(latestUserMessage)
+                                ? 'Сейчас модель перегружена. Попробуй чуть позже.'
+                                : 'The model is busy right now. Please try again shortly.',
+                            modelUnavailable: true,
+                        };
+                    }
                     if (toolsExposed) {
                         return {
                             text: `Маршрут инструментов ${executorProvider}/${executorModel} сейчас недоступен. Проверь ${LLM_KEY_ENV[executorProvider]} и настройки маршрута.`,
+                            modelUnavailable: true,
+                            ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                         };
                     }
                     const offline = tryOfflineFallback(latestUserMessage);
-                    if (offline) return { text: offline };
+                    if (offline && !context.scheduledInitiative) return { text: offline };
                     return {
                         text: 'Сейчас не удалось получить ответ от модели. Проверь LLM/Ollama и попробуй ещё раз.',
+                        modelUnavailable: true,
+                        ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                     };
                 }
 
@@ -755,6 +809,7 @@ export async function processWithLLM(
                         });
                         return advisorText;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         advisorStatus = 'error';
                         addSpanEvent('llm.advisor_consult_failed', {
                             advisor_call: advisorCalls,
@@ -784,21 +839,25 @@ export async function processWithLLM(
                     availableHandlers?: Record<
                         string,
                         (args: any, context?: RuntimeExecutionContext) => Promise<string>
-                    >
+                    >,
+                    onStart?: () => void
                 ): Promise<string | null> => {
                     if (callName === ADVISOR_TOOL_NAME) {
                         return await consultAdvisor(args);
                     }
 
-                    return await handleMetaTool(callName, args, runtimeContext, availableHandlers);
+                    return await handleMetaTool(callName, args, runtimeContext, availableHandlers, onStart);
                 };
 
                 let toolRounds = 0;
+                let progressStarted = false;
+                let rejectedSocialTools = false;
                 let finalizationAttempted = false;
                 const successfulMutationKinds = new Set<string>();
                 const successfulMutatingTools = new Set<string>();
                 const verifiedReports: string[] = [];
-                const uncertainCallTargets = new Set<string>();
+                const uncertainTargets = new Set<string>();
+                const heartbeatSettings: HeartbeatSettingValues = new Map();
                 const executionReceipt: Array<{
                     tool: string;
                     status: 'completed' | 'failed';
@@ -810,6 +869,7 @@ export async function processWithLLM(
                     'Finalization policy:',
                     '- No more tools are available for this turn.',
                     '- Give the user the best concise final answer supported by the tool results already present.',
+                    ...(foregroundReaction ? ['- Give a text answer without reaction tokens.'] : []),
                     '- State failures precisely from those results. Do not invent a temporary outage, a recovery, or a retry.',
                     '- Do not claim that work is still continuing unless a tool result explicitly confirms a background task.',
                     '- Do not mention tool-round limits, internal policies, or this instruction.',
@@ -845,6 +905,7 @@ export async function processWithLLM(
                         });
                         return null;
                     } catch (err: any) {
+                        checkForegroundTurn();
                         logError('LLM', 'finalization_failed', {
                             reason,
                             ...summarizeError(err),
@@ -855,6 +916,11 @@ export async function processWithLLM(
 
                 for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
                     if (!response?.toolCalls.length) break;
+                    if (!context.scheduledInitiative && startsWithSocialReaction(response.text)) {
+                        rejectedSocialTools = true;
+                        response = await finalizeWithoutTools('reaction_cannot_authorize_tools');
+                        break;
+                    }
 
                     toolRounds = round + 1;
                     addSpanEvent('llm.tool_round', {
@@ -867,9 +933,14 @@ export async function processWithLLM(
                     });
 
                     const toolResults: LLMMessage[] = [];
+                    collectHeartbeatSettings(response.toolCalls, heartbeatSettings);
 
                     const hasLongTool = response.toolCalls.some((c: any) => LONG_RUNNING_TOOLS.has(c.name));
-                    if (hasLongTool) {
+                    const wantsProgressReaction =
+                        hasLongTool &&
+                        foregroundReaction?.onLongToolStart &&
+                        response.text.trim() === PROGRESS_REACTION;
+                    if (hasLongTool && !context.scheduledInitiative && !wantsProgressReaction && !progressStarted) {
                         try {
                             await sendContextProgressSignal(context);
                         } catch {
@@ -878,15 +949,17 @@ export async function processWithLLM(
                     }
 
                     for (const call of response.toolCalls) {
+                        checkForegroundTurn();
                         let result: string;
                         let receipt: ActionReceipt | undefined;
-                        const phoneCall = call.name === 'delegate_phone_call';
-                        const callTarget = phoneCall ? String(call.args.phone ?? '').trim() : '';
+                        const receiptPolicy = getActionReceiptPolicyForTool(call.name);
+                        const target = receiptPolicy?.retryTarget?.(call.args);
+                        const targetKey = target ? `${call.name}:${target}` : undefined;
                         const reminder =
                             call.name === 'reminder_set' ||
                             (call.name === 'automations' && call.args.operation === 'set_reminder');
 
-                        if (phoneCall && uncertainCallTargets.has(callTarget)) {
+                        if (targetKey && uncertainTargets.has(targetKey)) {
                             toolResults.push({
                                 role: 'tool',
                                 toolCallId: call.id,
@@ -897,22 +970,32 @@ export async function processWithLLM(
                         }
 
                         try {
-                            result = await executeToolCall({
-                                toolName: call.name,
-                                toolArgs: call.args,
-                                context:
-                                    phoneCall || reminder
-                                        ? {
-                                              ...context,
-                                              reportActionReceipt: (value) => {
-                                                  receipt = value;
-                                              },
-                                          }
-                                        : context,
-                                handlers,
-                                metaHandler: metaToolHandler,
-                            });
+                            result =
+                                heartbeatMemoryError(call, heartbeatSettings) ??
+                                (await executeToolCall({
+                                    toolName: call.name,
+                                    toolArgs: call.args,
+                                    context: {
+                                        ...context,
+                                        reportActionReceipt: (value) => {
+                                            receipt = value;
+                                        },
+                                    },
+                                    handlers,
+                                    metaHandler: metaToolHandler,
+                                    onStart:
+                                        wantsProgressReaction &&
+                                        LONG_RUNNING_TOOLS.has(call.name) &&
+                                        allTools.some((tool) => tool.name === call.name)
+                                            ? () => {
+                                                  if (progressStarted) return;
+                                                  progressStarted = true;
+                                                  foregroundReaction.onLongToolStart?.();
+                                              }
+                                            : undefined,
+                                }));
                         } catch (err: any) {
+                            checkForegroundTurn();
                             result = `Error executing "${call.name}": ${err.message}`;
                             logError('LLM', 'tool_execution_failed', {
                                 tool: call.name,
@@ -920,26 +1003,21 @@ export async function processWithLLM(
                             });
                         }
 
+                        checkForegroundTurn();
                         if (receipt) {
                             verifiedReports.push(formatActionReceipt(receipt));
-                            if (
-                                receipt.action === 'phone_call' &&
-                                (receipt.status === 'submission_unknown' || receipt.status === 'result_unknown')
-                            ) {
-                                uncertainCallTargets.add(callTarget);
-                            }
-                        } else if (phoneCall || reminder) {
+                            if (receipt.retryBlocked && targetKey) uncertainTargets.add(targetKey);
+                        } else if (receiptPolicy || reminder) {
                             const detail = result.replace(/^\[TOOL_(?:RESULT|ERROR)\]\s*/u, '').trim();
                             verifiedReports.push(
-                                phoneCall ? detail : `Reminder creation was not confirmed.${detail ? ` ${detail}` : ''}`
+                                reminder ? `Reminder creation was not confirmed.${detail ? ` ${detail}` : ''}` : detail
                             );
                         }
 
                         const mutationKinds = inferMutationKinds(call.name, call.args);
                         const toolSucceeded = receipt
-                            ? receipt.action === 'reminder' ||
-                              (receipt.status === 'ended' && receipt.goalAchieved === true)
-                            : !phoneCall && !reminder && isSuccessfulMutationResult(result);
+                            ? receipt.completed
+                            : !receiptPolicy && !reminder && isSuccessfulMutationResult(call.name, result);
                         if (mutationKinds.size > 0 && toolSucceeded) {
                             successfulMutatingTools.add(call.name);
                             for (const kind of mutationKinds) {
@@ -973,6 +1051,7 @@ export async function processWithLLM(
                             }
                         }
                     } catch (err: any) {
+                        checkForegroundTurn();
                         finalStatus = 'follow_up_failed';
                         logError('LLM', 'follow_up_call_failed', summarizeError(err));
                         response = await finalizeWithoutTools('follow_up_failed');
@@ -983,9 +1062,25 @@ export async function processWithLLM(
                     }
                 }
 
-                if (!response?.text && !finalizationAttempted) {
+                const requiresTextReply = () => {
+                    if (
+                        !response?.text.trim() ||
+                        (!rejectedSocialTools &&
+                            (!foregroundReaction || (toolRounds === 0 && !foregroundReaction.requiresText)))
+                    ) {
+                        return false;
+                    }
+                    const text = stripReactionDirectives(response.text);
+                    return !text || isNoSendSentinel(text);
+                };
+                const rejectedReactionReply = requiresTextReply();
+                if ((!response?.text || rejectedReactionReply) && !finalizationAttempted) {
                     response = await finalizeWithoutTools(
-                        response?.toolCalls?.length ? 'tool_budget_exhausted' : 'empty_follow_up'
+                        rejectedReactionReply
+                            ? 'reaction_cannot_replace_text'
+                            : response?.toolCalls?.length
+                              ? 'tool_budget_exhausted'
+                              : 'empty_follow_up'
                     );
                 }
 
@@ -994,9 +1089,16 @@ export async function processWithLLM(
                     'app.llm.advisor_calls': advisorCalls,
                     'app.llm.finalization_attempted': finalizationAttempted,
                 });
-                const draftResponse = response?.text || '';
+                const draftResponse =
+                    requiresTextReply() || ((rejectedReactionReply || rejectedSocialTools) && !response?.text)
+                        ? 'Не удалось подготовить текстовый ответ. Попробуй ещё раз.'
+                        : response?.text || '';
+                const textAfterTools =
+                    rejectedSocialTools || (foregroundReaction && toolRounds > 0)
+                        ? stripReactionDirectives(draftResponse)
+                        : draftResponse;
                 const guardedResponse = enforceExecutionIntegrity(
-                    draftResponse,
+                    textAfterTools,
                     latestUserMessage,
                     successfulMutationKinds
                 );
@@ -1051,14 +1153,22 @@ export async function processWithLLM(
                     }, 2000);
                 }
 
-                return { text: textResponse };
+                return {
+                    text: textResponse,
+                    ...(context.scheduledInitiative && !textResponse ? { failure: finalStatus } : {}),
+                };
             } catch (error: any) {
+                if (error === FOREGROUND_TURN_INTERRUPTED) {
+                    finalStatus = 'suppressed';
+                    return { text: '', suppressed: 'foreground-turn' as const };
+                }
                 finalStatus = 'runtime_error';
                 recordActiveSpanException(error);
                 logError('LLM', 'runtime_error', summarizeError(error));
                 reportOperationalFailure('llm', error.message || 'unknown LLM error');
                 return {
                     text: 'Произошла ошибка при обработке запроса. Подробности записаны в лог; попробуй ещё раз через минуту.',
+                    ...(context.scheduledInitiative ? { failure: 'runtime error' } : {}),
                 };
             } finally {
                 recordLlmRequest(Date.now() - startedMs, {
