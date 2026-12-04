@@ -74,6 +74,7 @@ type ButlerInput = {
     taskId?: string;
     suppressNoSend?: boolean;
     correlationId?: string;
+    quietOnModelFailure?: boolean;
     reaction?: IncomingReaction;
     scheduledInitiative?: { deliveryKey: string; interrupted(): boolean };
 };
@@ -108,6 +109,7 @@ export async function handleButlerMessage(
                   taskId: arg1.taskId,
                   suppressNoSend: arg1.suppressNoSend,
                   correlationId: arg1.correlationId,
+                  quietOnModelFailure: arg1.quietOnModelFailure,
                   reaction: arg1.reaction,
                   scheduledInitiative: arg1.scheduledInitiative,
                   spaceId:
@@ -160,6 +162,7 @@ export async function handleButlerMessage(
             });
 
             let responseText: string;
+            let modelUnavailable: boolean | undefined;
             const reaction = !input.taskId && !input.scheduledInitiative ? input.reaction : undefined;
 
             if (simple) {
@@ -182,6 +185,7 @@ export async function handleButlerMessage(
                         : systemPrompt
                 );
                 responseText = result.text;
+                modelUnavailable = result.modelUnavailable;
                 addSpanAttributes({ 'app.butler.engine': result.fromOllama ? 'ollama' : 'llm_fallback' });
                 logEvent('triage', { simple: true, ollama: result.fromOllama, routing_source: routing.source });
                 logInfo('BUTLER', 'triage_complete', {
@@ -226,12 +230,17 @@ export async function handleButlerMessage(
                     return { status: 'failed', reason: response.failure };
                 }
                 responseText = response.text;
+                modelUnavailable = response.modelUnavailable;
                 addSpanAttributes({ 'app.butler.engine': 'llm' });
                 logEvent('triage', { simple: false, ollama: false, routing_source: routing.source });
                 logInfo('BUTLER', 'triage_complete', {
                     engine: 'llm',
                     ...summarizeText(responseText),
                 });
+            }
+
+            if (modelUnavailable && input.quietOnModelFailure && !input.taskId && !input.scheduledInitiative) {
+                return { status: 'no_send' };
             }
 
             const acknowledgment = reaction && !reaction.requiresText && readAcknowledgmentReaction(responseText);

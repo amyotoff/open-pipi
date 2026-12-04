@@ -91,7 +91,73 @@ afterEach(() => {
     db.closeDatabase();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     rmSync(directory, { recursive: true, force: true });
+});
+
+describe('Telegram model outages', () => {
+    async function failLocalModel() {
+        const ollama = await vi.importActual<typeof import('../core/ollama')>('../core/ollama');
+        localModel.mockImplementation(ollama.processWithOllama);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => new Response(null, { status: 503 }))
+        );
+        model.mockRejectedValue(Object.assign(new Error('Service unavailable.'), { status: 503 }));
+    }
+
+    it('stays quiet on a 429 after reactions were turned off', async () => {
+        const chat = -1000099;
+        const space = db.ensureTelegramSpace(String(chat), 'supergroup');
+        db.upsertGroundingOverride({
+            space_id: space.id,
+            kind: 'rule',
+            subject: 'Message reactions',
+            content: 'off',
+        });
+        model.mockRejectedValue(Object.assign(new Error('Too many requests.'), { status: 429 }));
+
+        await route(incoming('@pipi_bot, Спасибо!', { chat, thread: 324 }));
+
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(telegram).not.toHaveBeenCalled();
+        expect(queuedText()).toEqual([]);
+    });
+
+    it('gives a brief temporary error for a question during a confirmed 429', async () => {
+        model.mockRejectedValue(new Error('exceeded retry limit, last status: 429 Too Many Requests'));
+
+        await route(incoming('Когда подали отчёт?'));
+
+        expect(queuedText()).toEqual(['Сейчас модель перегружена. Попробуй чуть позже.']);
+    });
+
+    it.each([
+        { text: 'Спасибо!', pending: false, sendsError: false },
+        { text: 'Спасибо!', pending: true, sendsError: true },
+        { text: 'Спасибо, проверь смету.', pending: false, sendsError: true },
+        { text: 'Спасибо?', pending: false, sendsError: true },
+    ])(
+        'handles failed local fallback for "$text" (pending approval: $pending)',
+        async ({ text, pending, sendsError }) => {
+            await failLocalModel();
+            if (pending) {
+                const approvals = await import('../utils/approvals');
+                approvals.requireToolApproval(
+                    'browse_web',
+                    { chatId: '101', spaceId: 'telegram:101', userId: '101' },
+                    'Read an external report'
+                );
+            }
+
+            await route(incoming(text));
+
+            expect(localModel).toHaveBeenCalledOnce();
+            expect(queuedText()).toEqual(
+                sendsError ? ['Сейчас не удалось получить ответ от модели. Проверь LLM/Ollama и попробуй ещё раз.'] : []
+            );
+        }
+    );
 });
 
 describe('Telegram native message reactions', () => {

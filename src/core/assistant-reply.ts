@@ -1,3 +1,15 @@
+export function isStandaloneThanks(text: string, addressedToAssistant = false): boolean {
+    const body = addressedToAssistant
+        ? text
+              .trim()
+              .replace(/^@\w+[:,]?\s+|[\s,]+@\w+[.!]*$/gu, '')
+              .trim()
+        : text.trim();
+    return /^(?:спасибо(?: большое)?|большое спасибо|благодарю|мерси|спс|пасиб|thanks(?: a lot)?|thank you(?: so much)?|thx|grazie(?: mille)?|merci(?: beaucoup)?|gracias|danke)(?:[.!…\s🙏]|❤\uFE0F?)*$/iu.test(
+        body
+    );
+}
+
 export function isNoSendSentinel(text: string): boolean {
     const meaningfulLines = text
         .split(/\r?\n/)

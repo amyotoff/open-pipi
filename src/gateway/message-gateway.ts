@@ -35,6 +35,7 @@ import { getTransport } from '../transports/registry';
 import { markDialogueAccepted } from '../setup/dialogue-evidence';
 import { transcribeVoice } from '../core/voice-transcription';
 import { MESSAGE_REACTION_RULE, readMessageReactionPreference, type IncomingReaction } from '../core/message-reactions';
+import { isStandaloneThanks } from '../core/assistant-reply';
 import type { IncomingAttachment, IncomingMessage } from '../transports/types';
 
 const ACCESS_DENIED_REPLY = 'Sorry. I only work with approved users.';
@@ -369,6 +370,11 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             addSpanAttributes({ 'app.channel_mode': settings.channel_mode });
             if (settings.channel_mode !== 'full') return;
 
+            const standaloneThanks =
+                !message.sender.isBot &&
+                !message.content.attachments?.length &&
+                isStandaloneThanks(text, message.addressedToAssistant);
+
             finishTurn = beginForegroundTurn(space.id);
             if (voice) {
                 if (!participation.isDirect && !participation.isPrimaryGroup) return;
@@ -482,6 +488,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                     text: content,
                     spaceId: space.id,
                     correlationId: message.correlationId,
+                    quietOnModelFailure: standaloneThanks && !approval.hasApproval,
                     reaction: approval.hasApproval ? undefined : incomingReaction(message, space.id),
                 });
                 return;
@@ -525,6 +532,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 text: content,
                 spaceId: space.id,
                 correlationId: message.correlationId,
+                quietOnModelFailure: standaloneThanks && !hasApproval && message.addressedToAssistant === true,
                 reaction: hasApproval ? undefined : incomingReaction(message, space.id),
                 ...(participation.groupMode === 'external' ? { suppressNoSend: true } : {}),
             });

@@ -344,6 +344,10 @@ function tryOfflineFallback(_text: string): string | null {
     return null;
 }
 
+function isModelRateLimited(error?: { status?: number; message?: string } | null): boolean {
+    return error?.status === 429 || /\b(?:HTTP 429|429 Too Many Requests)\b/i.test(error?.message || '');
+}
+
 async function sendContextProgressSignal(context: RuntimeExecutionContext): Promise<void> {
     const runtime = await import('../channels/runtime');
     await runtime.sendContextTyping(context);
@@ -374,7 +378,7 @@ export async function processWithLLM(
     }: RuntimeExecutionContext & {
         foregroundReaction?: { requiresText: boolean; onLongToolStart?(): void };
     }
-): Promise<{ text: string; failure?: string; suppressed?: 'foreground-turn' }> {
+): Promise<{ text: string; failure?: string; modelUnavailable?: true; suppressed?: 'foreground-turn' }> {
     const latestUserMessage = messages.filter((message) => message.role === 'user').pop()?.content || '';
     return await withSpan(
         'llm.process',
@@ -590,9 +594,7 @@ export async function processWithLLM(
                     } catch (err: any) {
                         checkForegroundTurn();
                         lastError = err;
-                        const isRateLimit = err.status === 429 || err.message?.includes('429');
-
-                        if (isRateLimit) {
+                        if (isModelRateLimited(err)) {
                             const delay = 2000 + Math.random() * 1000;
                             addSpanEvent('llm.rate_limited', {
                                 model: att.label,
@@ -683,9 +685,18 @@ export async function processWithLLM(
                     finalStatus = 'upstream_unavailable';
                     finalProvider = finalProvider === 'ollama' ? 'ollama' : executorProvider;
                     reportOperationalFailure('llm', lastError?.message || 'all LLM attempts exhausted');
+                    if (isModelRateLimited(lastError) && !context.taskId && !context.scheduledInitiative) {
+                        return {
+                            text: /[а-яё]/i.test(latestUserMessage)
+                                ? 'Сейчас модель перегружена. Попробуй чуть позже.'
+                                : 'The model is busy right now. Please try again shortly.',
+                            modelUnavailable: true,
+                        };
+                    }
                     if (toolsExposed) {
                         return {
                             text: `Маршрут инструментов ${executorProvider}/${executorModel} сейчас недоступен. Проверь ${LLM_KEY_ENV[executorProvider]} и настройки маршрута.`,
+                            modelUnavailable: true,
                             ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                         };
                     }
@@ -693,6 +704,7 @@ export async function processWithLLM(
                     if (offline && !context.scheduledInitiative) return { text: offline };
                     return {
                         text: 'Сейчас не удалось получить ответ от модели. Проверь LLM/Ollama и попробуй ещё раз.',
+                        modelUnavailable: true,
                         ...(context.scheduledInitiative ? { failure: 'upstream unavailable' } : {}),
                     };
                 }

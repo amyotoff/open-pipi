@@ -68,7 +68,7 @@ export async function isOllamaAvailable(): Promise<boolean> {
 export async function processWithOllama(
     prompt: string,
     systemPrompt?: string
-): Promise<{ text: string; fromOllama: boolean }> {
+): Promise<{ text: string; fromOllama: boolean; modelUnavailable?: true }> {
     const available = await isOllamaAvailable();
 
     if (!available) {
@@ -124,7 +124,10 @@ export async function processWithOllama(
     }
 }
 
-async function fallbackToLLM(prompt: string, systemPrompt?: string): Promise<{ text: string; fromOllama: boolean }> {
+async function fallbackToLLM(
+    prompt: string,
+    systemPrompt?: string
+): Promise<{ text: string; fromOllama: boolean; modelUnavailable?: true }> {
     const { processWithLLM } = await import('./llm');
     const messages: any[] = [];
 
@@ -138,5 +141,9 @@ async function fallbackToLLM(prompt: string, systemPrompt?: string): Promise<{ t
         userId: 'ollama_fallback',
         allowedTools: [],
     });
-    return { text: result.text, fromOllama: false };
+    return {
+        text: result.text,
+        fromOllama: false,
+        ...(result.modelUnavailable ? { modelUnavailable: true } : {}),
+    };
 }
