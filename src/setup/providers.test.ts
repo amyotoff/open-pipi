@@ -59,47 +59,61 @@ describe('OpenRouter setup provider', () => {
         expect(error.message).not.toContain('secret provider body');
     });
 
-    it('requires a real tool call followed by a text continuation', async () => {
-        const request = vi
-            .fn<typeof fetch>()
-            .mockResolvedValueOnce(
-                jsonResponse({
-                    choices: [
-                        {
-                            message: {
-                                role: 'assistant',
-                                content: null,
-                                tool_calls: [
-                                    {
-                                        id: 'call-1',
-                                        type: 'function',
-                                        function: {
-                                            name: 'pipi_setup_probe',
-                                            arguments: JSON.stringify({ value: 'ready' }),
+    it.each(['vendor/tool-model', 'vendor/text-model'])(
+        'requires a real tool round trip and a text reply for executor %s',
+        async (model) => {
+            const toolsModel = 'vendor/tool-model';
+            const request = vi
+                .fn<typeof fetch>()
+                .mockResolvedValueOnce(
+                    jsonResponse({
+                        choices: [
+                            {
+                                message: {
+                                    role: 'assistant',
+                                    content: null,
+                                    tool_calls: [
+                                        {
+                                            id: 'call-1',
+                                            type: 'function',
+                                            function: {
+                                                name: 'pipi_setup_probe',
+                                                arguments: JSON.stringify({ value: 'ready' }),
+                                            },
                                         },
-                                    },
-                                ],
+                                    ],
+                                },
                             },
-                        },
-                    ],
-                })
-            )
-            .mockResolvedValueOnce(jsonResponse({ choices: [{ message: { role: 'assistant', content: 'Ready.' } }] }));
+                        ],
+                    })
+                )
+                .mockImplementation(async () =>
+                    jsonResponse({ choices: [{ message: { role: 'assistant', content: 'Ready.' } }] })
+                );
 
-        await expect(
-            validateOpenRouterConnection({ apiKey: 'sk-or-v1-private', model: 'vendor/tool-model' }, { fetch: request })
-        ).resolves.toEqual({ model: 'vendor/tool-model', textReady: true, toolRoundTripReady: true });
-        expect(request).toHaveBeenCalledTimes(2);
-        const first = JSON.parse(String(request.mock.calls[0][1]?.body));
-        const second = JSON.parse(String(request.mock.calls[1][1]?.body));
-        expect(first.tool_choice.function.name).toBe('pipi_setup_probe');
-        expect(second.messages.at(-1)).toEqual({
-            role: 'tool',
-            tool_call_id: 'call-1',
-            content: '{"ok":true,"value":"ready"}',
-        });
-        expect(second.tool_choice).toBe('none');
-    });
+            await expect(
+                validateOpenRouterConnection({ apiKey: 'sk-or-v1-private', model, toolsModel }, { fetch: request })
+            ).resolves.toEqual({ model, textReady: true, toolRoundTripReady: true });
+            expect(request).toHaveBeenCalledTimes(model === toolsModel ? 2 : 3);
+            const first = JSON.parse(String(request.mock.calls[0][1]?.body));
+            const second = JSON.parse(String(request.mock.calls[1][1]?.body));
+            expect(first.model).toBe(toolsModel);
+            expect(second.model).toBe(toolsModel);
+            expect(first.tool_choice.function.name).toBe('pipi_setup_probe');
+            expect(second.messages.at(-1)).toEqual({
+                role: 'tool',
+                tool_call_id: 'call-1',
+                content: '{"ok":true,"value":"ready"}',
+            });
+            expect(second.tool_choice).toBe('none');
+            if (model !== toolsModel) {
+                const third = JSON.parse(String(request.mock.calls[2][1]?.body));
+                expect(third.model).toBe(model);
+                expect(third.messages).toEqual([{ role: 'user', content: expect.any(String) }]);
+                expect(third).not.toHaveProperty('tools');
+            }
+        }
+    );
 
     it('rejects a model that calls the probe with different arguments', async () => {
         const request = vi.fn<typeof fetch>().mockResolvedValue(

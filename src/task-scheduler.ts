@@ -2,6 +2,7 @@ import cron from 'node-cron';
 import { runSystemHealthCheck, runDatabaseBackup } from './agents/sysadmin';
 import { checkReminders } from './agents/reminders';
 import { runHeartbeat } from './core/healthcheck';
+import { checkFollowups } from './core/followups';
 import { checkTaskDeadlines, ensureDefaultAssistantTasksForActiveSpaces, registerScheduledTasks } from './core/tasks';
 import { cleanupSystemMetricsHistory, cleanupToolExecutionLogs, cleanupToolLogs } from './db';
 
@@ -20,6 +21,11 @@ export function startTaskScheduler() {
                 await runHeartbeat();
             } catch (e) {
                 console.error('[CRON] Heartbeat error:', e);
+            }
+            try {
+                await checkFollowups();
+            } catch (e) {
+                console.error('[CRON] Follow-up check error:', e);
             }
         },
         TZ

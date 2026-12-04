@@ -178,6 +178,10 @@ export interface TransportDestination {
     threadId?: string;
 }
 
+export const ACKNOWLEDGMENT_REACTIONS = ['👍', '❤', '🙏', '👏', '🎉', '😁', '🔥', '🤗'] as const;
+export type AcknowledgmentReaction = (typeof ACKNOWLEDGMENT_REACTIONS)[number];
+export type MessageReaction = AcknowledgmentReaction | '👀';
+
 export interface TransportCapabilities {
     markdown: boolean;
     attachments: boolean;
@@ -242,6 +246,14 @@ export interface TransportAdapter {
     stop(): Promise<void>;
 
     send(destination: TransportDestination, message: OutgoingMessage): Promise<DeliveryResult>;
+
+    /** Set the assistant's reaction on an existing message at this destination. */
+    react?(
+        destination: TransportDestination,
+        transportMessageId: string,
+        emoji: MessageReaction,
+        signal?: AbortSignal
+    ): Promise<boolean>;
 
     getCapabilities(destination?: TransportDestination): Promise<TransportCapabilities>;
 

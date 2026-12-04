@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RuntimeExecutionContext } from '../core/runtime-context';
 import { HOUSEHOLD_CHAT_ID } from '../config';
-import { getSpace, listTransportBindingsForSpace } from '../db';
+import { getDb, getSpace, listTransportBindingsForSpace } from '../db';
 import { resolveSpaceOperationalSettings } from '../core/space-preferences';
 import { getChannel } from './_registry';
 import { enqueueDelivery } from '../gateway/outbox';
@@ -72,7 +72,7 @@ export function buildChannelPersonId(channel: string, senderId: string): string 
  * delivery is asynchronous — and callers that gate a "already notified" flag on
  * it are better off for it, because the outbox keeps trying.
  */
-async function enqueueOutgoing(input: {
+function enqueueOutgoing(input: {
     channel: string;
     channelRef: string;
     text?: string;
@@ -81,7 +81,7 @@ async function enqueueOutgoing(input: {
     opts?: MessageOptions | FileOptions;
     idempotencyKey?: string;
     endpointType?: TransportDestination['endpointType'];
-}): Promise<SendResult> {
+}): SendResult {
     const message: OutgoingMessage = {
         id: randomUUID(),
         content: {
@@ -130,7 +130,7 @@ export async function sendChannelMessage(
     text: string,
     opts?: MessageOptions
 ): Promise<SendResult> {
-    return enqueueOutgoing({ channel, channelRef, text, opts });
+    return enqueueOutgoing({ channel, channelRef, text, opts, idempotencyKey: opts?.idempotencyKey });
 }
 
 /**
@@ -253,22 +253,26 @@ async function fanOutToSpace(input: {
               },
           ];
 
-    let firstResult: SendResult | undefined;
-    for (const destination of destinations) {
-        const result = await enqueueOutgoing({
-            channel: destination.channel,
-            channelRef: destination.channelRef,
-            text: input.text,
-            attachment: input.attachment,
-            spaceId: space.id,
-            endpointType: destination.endpointType,
-            opts: input.opts,
-            idempotencyKey: baseKey ? `${baseKey}${destination.keySuffix}` : undefined,
-        });
-        firstResult = firstResult ?? result;
-    }
-
-    return firstResult ?? { success: true };
+    const enqueueAll = (): SendResult => {
+        let firstResult: SendResult | undefined;
+        for (const destination of destinations) {
+            const result = enqueueOutgoing({
+                channel: destination.channel,
+                channelRef: destination.channelRef,
+                text: input.text,
+                attachment: input.attachment,
+                spaceId: space.id,
+                endpointType: destination.endpointType,
+                opts: input.opts,
+                idempotencyKey: baseKey ? `${baseKey}${destination.keySuffix}` : undefined,
+            });
+            if (!firstResult?.messageId) firstResult = result;
+        }
+        return firstResult ?? { success: true };
+    };
+    // A restart may find any of the initiative's deliveries and recover its
+    // receipt. Commit every destination and piece together before doing so.
+    return baseKey ? getDb().transaction(enqueueAll)() : enqueueAll();
 }
 
 export async function sendSpaceMessage(spaceId: string, text: string, opts?: MessageOptions): Promise<SendResult> {

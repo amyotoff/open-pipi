@@ -230,10 +230,9 @@ const skill: SkillManifest = {
             });
             if (res.changes === 1) {
                 context.reportActionReceipt?.({
-                    action: 'reminder',
-                    status: 'created',
-                    id: String(res.lastInsertRowid),
-                    schedule: `${formattedRemindAt}.${recurrenceNote}`,
+                    message: `Reminder #${res.lastInsertRowid} set for ${formattedRemindAt}.${recurrenceNote}`,
+                    completed: true,
+                    evidence: { id: String(res.lastInsertRowid), schedule: `${formattedRemindAt}.${recurrenceNote}` },
                 });
             }
             return `[TOOL_RESULT] Reminder set (ID: ${res.lastInsertRowid}) for ${formattedRemindAt}.${recurrenceNote}`;

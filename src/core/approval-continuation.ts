@@ -28,13 +28,9 @@ export async function executeApprovedToolContinuations(
             channelRef: context.channelRef,
             allowedTools: [continuation.toolName],
             disabledTools: [],
-            ...(continuation.toolName === 'delegate_phone_call'
-                ? {
-                      reportActionReceipt: (value: ActionReceipt) => {
-                          receipt = value;
-                      },
-                  }
-                : {}),
+            reportActionReceipt: (value) => {
+                receipt = value;
+            },
         };
 
         try {

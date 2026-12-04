@@ -1,5 +1,5 @@
 import { FunctionDeclaration } from '../core/llm-types';
-import { CapabilityMeta, SkillManifest } from './_types';
+import { CapabilityMeta, SkillManifest, SkillToolMeta } from './_types';
 import { getDb, getMembership, getResident, getSpace, memberHasTrustFlag } from '../db';
 import { getAssistantPack } from '../core/assistant-pack';
 import { getPackToolsForContext, executePackTool } from '../core/pack-tool-runtime';
@@ -39,11 +39,13 @@ import homeAssistantSkill from './home-assistant.skill';
 // Optional addon: dormant unless a pack lists `phone` in enabled_capabilities
 // and a voice provider is configured. See docs/addons.md.
 import phoneSkill from './phone.skill';
+import storeShoppingSkill from './store-shopping.skill';
 
 const ALL_SKILLS: SkillManifest[] = [
     memorySkill,
     phoneSkill,
     shoppingSkill,
+    storeShoppingSkill,
     todosSkill,
     browsingSkill,
     webrunSkill,
@@ -139,7 +141,7 @@ function isSkillAllowedForContext(skill: SkillManifest, context: RuntimeExecutio
     const pack = getAssistantPack(space?.assistant_pack_id || 'jeeves');
     const meta = getCapabilityMeta(skill.name);
 
-    if (!pack.enabled_capabilities.includes(skill.name)) {
+    if (!pack.enabled_capabilities.includes(skill.name) || skill.isAvailable?.() === false) {
         return false;
     }
 
@@ -308,6 +310,23 @@ export function getRegisteredCapabilitiesForContext(context?: RuntimeExecutionCo
         }));
 }
 
+export function getActionReceiptPolicyForTool(toolName: string): SkillToolMeta['action_receipt'] {
+    const registration = SKILL_TOOL_REGISTRY.get(toolName);
+    return registration?.skill.toolMeta?.[toolName]?.action_receipt;
+}
+
+export function getAutomationAlias(operation: string) {
+    for (const skill of ALL_SKILLS) {
+        const aliases = skill.automationAliases;
+        if (!aliases || !Object.hasOwn(aliases, operation)) continue;
+        const alias = aliases[operation];
+        const target = SKILL_TOOL_REGISTRY.get(alias.tool);
+        if (target?.skill === skill && target.meta.run_mode === 'inline' && target.meta.approval === 'none')
+            return alias;
+    }
+    return undefined;
+}
+
 export function getToolExecutionSpecForContext(
     toolName: string,
     args: any,
@@ -340,6 +359,7 @@ export async function initAllSkills(): Promise<void> {
     console.log(`[REGISTRY] Initializing ${ALL_SKILLS.length} skills...`);
 
     for (const skill of ALL_SKILLS) {
+        if (skill.isAvailable?.() === false) continue;
         // 1. Run migrations
         if (skill.migrations) {
             const db = getDb();

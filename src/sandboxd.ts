@@ -8,8 +8,8 @@ import {
     withSpan,
 } from './observability';
 import { SandboxErrorResponse, SandboxPackToolRequest } from './core/sandbox-contract';
+import { appVersion } from './core/app-version';
 
-const APP_VERSION = process.env.npm_package_version || '2.9.0';
 const SANDBOXD_PORT = Number(process.env.SANDBOXD_PORT || 4100);
 const SANDBOXD_TOKEN = process.env.SANDBOXD_TOKEN || '';
 const SANDBOXD_MAX_IN_FLIGHT = Math.max(1, Number(process.env.SANDBOXD_MAX_IN_FLIGHT || 2));
@@ -76,7 +76,7 @@ async function startSandboxd(): Promise<void> {
     await initializeOpenTelemetry({
         serviceName: 'open-pipi-sandboxd',
         serviceNamespace: 'open-pipi',
-        serviceVersion: APP_VERSION,
+        serviceVersion: appVersion(),
     });
 
     const [{ default: express }, sandboxRunner] = await Promise.all([

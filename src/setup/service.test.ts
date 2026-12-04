@@ -29,6 +29,7 @@ function configMemory(initial: SetupStoredConfig = { settings: {}, credentials: 
                 settings: { ...value.settings, ...patch.settings },
                 credentials: { ...value.credentials, ...patch.credentials },
             };
+            for (const key of patch.unsetSettings || []) delete value.settings[key];
             return cloneConfig(value);
         },
         current: () => cloneConfig(value),
@@ -121,7 +122,7 @@ function successFetch(updates?: unknown[]): typeof fetch {
         }
         if (url.includes('/chat/completions')) {
             const body = JSON.parse(String(init?.body));
-            if (body.tool_choice === 'none') {
+            if (!body.tools || body.tool_choice === 'none') {
                 return new Response(JSON.stringify({ choices: [{ message: { content: 'Ready.' } }] }));
             }
             return new Response(
@@ -171,9 +172,13 @@ describe('setup service', () => {
         expect(request).not.toHaveBeenCalled();
         expect(state.provider).toMatchObject({ configured: true, validated: false });
         expect(state.telegram).toMatchObject({ configured: true, validated: false });
+        expect(state.models?.main).toMatchObject({ provider: 'openrouter', model: 'test/model', keyConfigured: true });
         expect(JSON.stringify(state)).not.toContain(API_KEY);
         expect(JSON.stringify(state)).not.toContain(TOKEN);
         await expect(service.validateConnections()).rejects.toMatchObject({ code: 'read_only' });
+        await expect(service.setModels({ main: 'test/another-model' })).rejects.toMatchObject({
+            code: 'read_only',
+        });
     });
 
     it('keeps connection edits locked while runtime is active but saves owner preferences live', async () => {
@@ -213,6 +218,9 @@ describe('setup service', () => {
         expect(lock.acquire).not.toHaveBeenCalled();
         expect((await service.status()).phase).toBe('running');
         await expect(service.setManualOpenRouterKey('sk-or-v1-replacement')).rejects.toMatchObject({
+            code: 'runtime_active',
+        });
+        await expect(service.setModels({ main: 'test/another-model' })).rejects.toMatchObject({
             code: 'runtime_active',
         });
         const updated = await service.setMetadata({ language: 'ru', timezone: 'Europe/Rome' });
@@ -425,6 +433,9 @@ describe('setup service', () => {
         });
         const first = concurrent.setManualOpenRouterKey(API_KEY);
         await expect(concurrent.setTelegramToken(TOKEN)).rejects.toMatchObject({ code: 'operation_in_progress' });
+        await expect(concurrent.setModels({ main: 'test/replacement' })).rejects.toMatchObject({
+            code: 'operation_in_progress',
+        });
         release(new Response('{}', { status: 503 }));
         await expect(first).rejects.toBeInstanceOf(SetupServiceError);
     });
@@ -459,7 +470,221 @@ describe('setup service', () => {
         expect((await service.status()).provider.status).toBe('error');
         await service.setManualOpenRouterKey(newKey);
         expect(config.current().credentials.OPENROUTER_API_KEY).toBe(newKey);
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/model',
+            LLM_TOOLS_MODEL: 'test/model',
+        });
         expect((await service.status()).provider.status).toBe('ready');
+    });
+
+    it('saves the main model before the first key and validates it for text and tools when connecting', async () => {
+        const config = configMemory();
+        const request = vi.mocked(successFetch());
+        const service = await createSetupService({
+            dataDir: '/test/data',
+            runtime: runtimeController(),
+            operatorEnv: {},
+            readConfig: config.read,
+            updateConfig: config.update,
+            acquireLock: lockFactory().acquire,
+            fetch: request,
+        });
+
+        const pending = await service.setModels({
+            main: 'test/main-model',
+            heartbeat: { selection: 'liquid-d1.3-ultra' },
+        });
+        expect(request).not.toHaveBeenCalled();
+        expect(pending.models).toMatchObject({
+            main: { provider: 'openrouter', model: 'test/main-model', keyConfigured: false },
+            heartbeat: { model: 'liquid/d1.3-ultra', protocol: 'decisions', keyConfigured: false },
+        });
+        expect(config.current().credentials).toEqual({});
+
+        const connected = await service.setManualOpenRouterKey(API_KEY);
+        expect(connected.provider).toMatchObject({ status: 'ready', model: 'test/main-model' });
+        expect(connected.models?.heartbeat).toMatchObject({ keyConfigured: true, protocol: 'decisions' });
+        expect(request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual([
+            'test/main-model',
+            'test/main-model',
+        ]);
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/main-model',
+            LLM_TOOLS_MODEL: 'test/main-model',
+            LLM_HEARTBEAT_MODEL: 'liquid/d1.3-ultra',
+        });
+    });
+
+    it('validates changed models before persisting and keeps the working configuration when the provider rejects a candidate', async () => {
+        const config = configMemory(readyConfig('77'));
+        const success = successFetch();
+        const request = vi.fn<typeof fetch>((url, init) => {
+            if (
+                String(url).includes('/chat/completions') &&
+                JSON.parse(String(init?.body)).model === 'test/broken-model'
+            ) {
+                return Promise.resolve(
+                    new Response(JSON.stringify({ error: 'private upstream details' }), { status: 400 })
+                );
+            }
+            return success(url, init);
+        });
+        const service = await createSetupService({
+            dataDir: '/test/data',
+            runtime: runtimeController(),
+            operatorEnv: {},
+            readConfig: config.read,
+            updateConfig: config.update,
+            acquireLock: lockFactory().acquire,
+            fetch: request,
+        });
+
+        request.mockClear();
+        await service.setModels({ main: 'test/new-main' });
+        expect(request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual([
+            'test/new-main',
+            'test/new-main',
+        ]);
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/new-main',
+            LLM_TOOLS_MODEL: 'test/new-main',
+        });
+        request.mockClear();
+        await expect(service.setModels({ main: 'test/broken-model' })).rejects.toMatchObject({
+            code: 'provider_unavailable',
+        });
+        expect(request).toHaveBeenCalledTimes(1);
+        expect(config.current()).toEqual({
+            ...readyConfig('77'),
+            settings: {
+                ...readyConfig('77').settings,
+                LLM_EXECUTOR_MODEL: 'test/new-main',
+                LLM_TOOLS_MODEL: 'test/new-main',
+            },
+        });
+        const status = await service.status();
+        expect(status.provider).toMatchObject({ model: 'test/new-main', status: 'ready', validated: true });
+        expect(JSON.stringify(status)).not.toContain('private upstream details');
+
+        request.mockClear();
+        const updated = await service.setModels({
+            main: 'test/new-main',
+            heartbeat: { selection: 'bison-31b' },
+        });
+        expect(request).not.toHaveBeenCalled();
+        expect(updated.models?.heartbeat).toMatchObject({ model: 'baseten/bison-1', protocol: 'decisions' });
+        await service.setModels({ heartbeat: { selection: 'inherit' } });
+        expect(request).not.toHaveBeenCalled();
+        expect(config.current().settings.LLM_HEARTBEAT_MODEL).toBeUndefined();
+    });
+
+    it('keeps existing split models through a heartbeat-only edit and OpenRouter reconnect', async () => {
+        const previous = readyConfig();
+        const config = configMemory({ ...previous, settings: { ...previous.settings, LLM_TOOLS_MODEL: 'test/tools' } });
+        const request = vi.mocked(successFetch());
+        const service = await createSetupService({
+            dataDir: '/test/data',
+            runtime: runtimeController(),
+            operatorEnv: {},
+            readConfig: config.read,
+            updateConfig: config.update,
+            acquireLock: lockFactory().acquire,
+            fetch: request,
+        });
+        const modelCalls = () =>
+            request.mock.calls
+                .filter(([url]) => String(url).endsWith('/chat/completions'))
+                .map(([, init]) => JSON.parse(String(init?.body)).model);
+
+        expect(modelCalls()).toEqual(['test/tools', 'test/tools', 'test/model']);
+        request.mockClear();
+        await service.setModels({ heartbeat: { selection: 'bison-31b' } });
+        expect(request).not.toHaveBeenCalled();
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/model',
+            LLM_TOOLS_MODEL: 'test/tools',
+        });
+
+        await service.setManualOpenRouterKey('test-replacement-key');
+        expect(modelCalls()).toEqual(['test/tools', 'test/tools', 'test/model']);
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/model',
+            LLM_TOOLS_MODEL: 'test/tools',
+            LLM_HEARTBEAT_MODEL: 'baseten/bison-1',
+        });
+
+        request.mockClear();
+        await service.setModels({ main: 'test/unified' });
+        expect(modelCalls()).toEqual(['test/unified', 'test/unified']);
+        expect(config.current().settings).toMatchObject({
+            LLM_EXECUTOR_MODEL: 'test/unified',
+            LLM_TOOLS_MODEL: 'test/unified',
+            LLM_HEARTBEAT_MODEL: 'baseten/bison-1',
+        });
+    });
+
+    it('rejects a model change locked by an operator override before probing or writing', async () => {
+        const config = configMemory(readyConfig('77'));
+        const request = vi.mocked(successFetch());
+        const update = vi.fn(config.update);
+        const service = await createSetupService({
+            dataDir: '/test/data',
+            runtime: runtimeController(),
+            operatorEnv: { LLM_EXECUTOR_MODEL: 'test/pinned-executor' },
+            readConfig: config.read,
+            updateConfig: update,
+            acquireLock: lockFactory().acquire,
+            fetch: request,
+        });
+        request.mockClear();
+
+        await expect(service.setModels({ main: 'test/replacement' })).rejects.toMatchObject({
+            code: 'environment_conflict',
+            message: expect.stringContaining('LLM_EXECUTOR_MODEL'),
+        });
+        await expect(service.setModels({ executor: 'test/replacement' })).rejects.toMatchObject({
+            code: 'invalid_models',
+        });
+        await expect(service.setModels({ heartbeat: { selection: 'unknown-preset' } })).rejects.toMatchObject({
+            code: 'invalid_models',
+            message: 'Unknown heartbeat model preset.',
+        });
+        expect(request).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+    });
+
+    it.each(['gemini', 'openrouter'])('safely replaces native tools when text uses %s', async (provider) => {
+        const model = provider === 'openrouter' ? 'test/text-model' : 'gemini-2.5-flash';
+        const config = configMemory({
+            settings: {
+                LLM_PROVIDER: provider,
+                LLM_EXECUTOR_MODEL: model,
+                LLM_TOOLS_PROVIDER: 'gemini',
+                LLM_TOOLS_MODEL: 'gemini-3-pro-preview',
+            },
+            credentials: { GEMINI_API_KEY: 'test-native-key' },
+        });
+        const request = vi.mocked(successFetch());
+        const service = await createSetupService({
+            dataDir: '/test/data',
+            runtime: runtimeController(),
+            operatorEnv: {},
+            readConfig: config.read,
+            updateConfig: config.update,
+            acquireLock: lockFactory().acquire,
+            fetch: request,
+        });
+
+        await service.setManualOpenRouterKey(API_KEY);
+        expect(request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model)).toEqual([
+            'google/gemini-2.5-flash',
+            'google/gemini-2.5-flash',
+            ...(provider === 'openrouter' ? [model] : []),
+        ]);
+        expect(config.current().credentials).toEqual({
+            OPENROUTER_API_KEY: API_KEY,
+            GEMINI_API_KEY: 'test-native-key',
+        });
     });
 
     it('releases setup ownership before starting and reports dialogue verification separately', async () => {

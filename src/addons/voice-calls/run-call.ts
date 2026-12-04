@@ -22,7 +22,8 @@ export async function runCall(provider: VoiceProvider, toNumber: string, options
             outcome.transcript,
             outcome.analysis,
             options.payload.task_type,
-            outcome.status
+            outcome.status,
+            outcome.terminalStatus
         ),
     };
 }

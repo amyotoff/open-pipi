@@ -56,7 +56,7 @@ async function loadButler(options: { task?: any; briefUrl?: string | null } = {}
     const processWithLLM = vi.fn(async () => ({ text: 'Complex reply' }));
     const processWithVision = vi.fn(async () => ({ text: 'Image reply' }));
     const processWithOllama = vi.fn(async () => ({ text: 'Simple reply', fromOllama: true }));
-    const sendMessageToChat = vi.fn(async () => undefined);
+    const sendMessageToChat = vi.fn(async () => ({ success: true, messageId: 'outbox:brief-reply' }));
     const sendFileToChat = vi.fn(async () => ({ success: true, messageId: 'file-1' }));
     const getFile = vi.fn(async () => ({ file_path: 'photo.jpg' }));
 

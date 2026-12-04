@@ -169,7 +169,7 @@ export function mountAdminRoutes(app: Express, deps: AdminRouteDependencies): vo
      * the client is offered, so a hand-written request cannot put a space into
      * a state the UI could not.
      */
-    app.patch('/api/admin/spaces/:spaceId', writeGuard, (req: AuthedRequest, res: Response) => {
+    app.patch('/api/admin/spaces/:spaceId', writeGuard, async (req: AuthedRequest, res: Response) => {
         const spaceId = String(req.params.spaceId);
         if (!getSpace(spaceId)) {
             res.status(404).json(NOT_FOUND);
@@ -209,6 +209,10 @@ export function mountAdminRoutes(app: Express, deps: AdminRouteDependencies): vo
             if (changes.status === 'ARCHIVED' && changes.channel_mode === undefined) changes.channel_mode = 'off';
         }
         if (changes.channel_mode) updateSpacePolicy(spaceId, { channel_mode: changes.channel_mode });
+        if (changes.grounding || changes.status || changes.channel_mode) {
+            const { rescheduleInitiativeForSpace } = await import('../core/tasks');
+            rescheduleInitiativeForSpace(spaceId);
+        }
 
         const by = req.session!.participantId;
         logEvent('admin_space_update', { space_id: spaceId, by, changes });

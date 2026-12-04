@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { resolveGlobalHeartbeatRoute } from '../core/heartbeat-route';
 import { LLM_KEY_ENV, resolveLlmConfig } from '../core/llm-config';
 import type { RuntimeMode } from './process-lock';
 import { readProcessLock, type ProcessLockStatus } from './process-lock';
@@ -117,12 +118,26 @@ export function backgroundConfigurationMismatches(
     ] as const) {
         compare(key, effectiveValue, persistentValue);
     }
-    for (const provider of new Set([
+    const providers = new Set([
         effectiveLlm.provider,
         effectiveLlm.toolsProvider,
         effectiveLlm.visionProvider,
         effectiveLlm.searchProvider,
-    ])) {
+    ]);
+    try {
+        const effectiveHeartbeat = resolveGlobalHeartbeatRoute(effective);
+        const persistentHeartbeat = resolveGlobalHeartbeatRoute(persistent);
+        providers.add(effectiveHeartbeat.provider);
+        if (effectiveHeartbeat.source === 'global' || persistentHeartbeat.source === 'global') {
+            compare('LLM_HEARTBEAT_PROVIDER', effectiveHeartbeat.provider, persistentHeartbeat.provider);
+            compare('LLM_HEARTBEAT_MODEL', effectiveHeartbeat.model, persistentHeartbeat.model);
+            compare('LLM_HEARTBEAT_PROTOCOL', effectiveHeartbeat.protocol, persistentHeartbeat.protocol);
+        }
+    } catch {
+        // A partial or incompatible route cannot be replayed safely by the background service.
+        mismatches.add('LLM_HEARTBEAT_MODEL');
+    }
+    for (const provider of providers) {
         const credentialKey = LLM_KEY_ENV[provider];
         compare(credentialKey);
     }

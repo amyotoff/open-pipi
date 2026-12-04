@@ -24,6 +24,7 @@ import {
     revokeGoogleOAuthTokens,
 } from '../core/google-oauth';
 import { executeChannelCommand } from '../core/channel-commands';
+import { isFollowupTask } from '../core/followups';
 import { getRegisteredHandlers } from '../skills/_registry';
 import { MEMBERS_USAGE, parseMembersCommandRequest } from './members-command';
 import {
@@ -822,7 +823,7 @@ bot.command('tasks', async (ctx) => {
     }
 
     const visibleTasks = result.startsWith('[TOOL_RESULT] Active scheduled tasks:')
-        ? listTasks(buildTelegramSpaceId(chatId), 'active')
+        ? listTasks(buildTelegramSpaceId(chatId), 'active').filter((task) => !isFollowupTask(task))
         : [];
     await ctx.reply(
         result.replace('[TOOL_RESULT] ', ''),
@@ -859,7 +860,7 @@ bot.action(/^tasks:(all|add|list|view|run|pause|resume)(?::([A-Za-z0-9_-]+))?$/,
             ? '[TOOL_RESULT] All scheduled tasks:'
             : '[TOOL_RESULT] Active scheduled tasks:';
         const visibleTasks = result.startsWith(expectedHeader)
-            ? listTasks(spaceId, includeInactive ? undefined : 'active')
+            ? listTasks(spaceId, includeInactive ? undefined : 'active').filter((task) => !isFollowupTask(task))
             : [];
         await ctx.answerCbQuery(includeInactive ? 'Showing all tasks' : 'Showing active tasks');
         await ctx.editMessageText(result.replace('[TOOL_RESULT] ', ''), buildTasksKeyboard(visibleTasks));
@@ -874,7 +875,12 @@ bot.action(/^tasks:(all|add|list|view|run|pause|resume)(?::([A-Za-z0-9_-]+))?$/,
         return;
     }
 
-    const task = token ? findTelegramTask(listTasks(spaceId), token) : undefined;
+    const task = token
+        ? findTelegramTask(
+              listTasks(spaceId).filter((entry) => !isFollowupTask(entry)),
+              token
+          )
+        : undefined;
     if (!task) {
         await ctx.answerCbQuery('This task is no longer available.');
         return;

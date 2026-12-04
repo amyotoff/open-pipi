@@ -40,10 +40,25 @@ PiPi is ready for its first assignment.
 **[Ask your coding agent to install PiPi →](#let-your-coding-agent-set-it-up)**
 
 [![CI](https://github.com/amyotoff/open-pipi/actions/workflows/ci.yml/badge.svg)](https://github.com/amyotoff/open-pipi/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-2.9.0-informational.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-2.5.0-informational.svg)](package.json)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D24-green.svg)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-blue.svg)](https://www.typescriptlang.org)
+
+## PiPi 2.5 Xmass
+
+Xmass is the release after v2.9.0. For an upgrade, select the `v2.5.0` tag explicitly once published. Sorting tags by version number will put v2.9.0 first.
+
+Tell PiPi when to check in, what would be worth hearing about, and when to leave a subject alone. Each conversation has its own rhythm. A quiet check with no new signal uses zero model calls.
+
+| Try saying this in Telegram | What happens |
+| --- | --- |
+| “Check in at 9 and 5. Until Friday, check hourly from 9 to 6.” | PiPi uses the temporary hours through Friday, then resumes the ordinary rhythm in the chat’s time zone. |
+| “When someone here says ‘the hall is open’, come back with the cheaper venue.” | PiPi saves the promise. When the phrase arrives in that chat, it uses the earlier conversation to answer. “Drop the venue comparison” cancels the outstanding promise. |
+| “What do you do on your own? Skip the morning brief today.” | PiPi lists routines and open promises. The morning brief resumes at its next scheduled occurrence. |
+| “A heart on a simple thanks is enough.” | PiPi can react directly to the original message. “Fewer reactions” and “no reactions here” are chat preferences. A question still gets a text reply. |
+
+Guided setup starts with one main model. Under **Models** you can give heartbeat its own Bison 31B, Liquid d1.3 Ultra, or custom model. You can also change the heartbeat model from the chat. Phone calls and store checkout are separate optional modules. [Release notes](CHANGELOG.md) · [Heartbeat guide and examples](docs/next-release-heartbeat.md) · [Optional modules](docs/addons.md)
 
 ## TL;DR
 
@@ -127,6 +142,8 @@ setup or manage the current installation.
 1. **Connect AI.** Sign in through OpenRouter or enter an existing key in the private field. PiPi
    checks text and tool calls using that connection; the guided setup does not require a second
    Gemini key. OpenRouter bills model usage separately from ChatGPT or Claude subscriptions.
+   PiPi starts with one model for chat, tools and scheduled heartbeat reviews. Under **Models** you can
+   choose a different main model or give heartbeat its own model.
 2. **Connect Telegram.** Follow the short BotFather guide to create a bot, or enter an existing
    bot token privately. Open the one-time link, press Start in Telegram, then confirm **This is me**
    on the setup page. You do not need to find your numeric Telegram ID.
@@ -781,6 +798,7 @@ An addon is a capability the runtime does not need: it ships in the repo, costs 
 | Addon | What it does | Turned on by |
 | --- | --- | --- |
 | [Voice calls](docs/addons.md) | Delegates an outbound phone call to a voice agent — bookings, appointments, checking a fact, relaying a message — and returns a structured result | `pnpm add retell-sdk`, provider env vars, and the `phone` capability in your pack |
+| [Store shopping](docs/addons.md#store-shopping) | Compares offers and prepares a priced cart. The user completes checkout with the merchant. | Enable `store_shopping` in the pack. Set `PIPI_DEMO_SHOPPING=1` to try the two offline demo stores. |
 | [Home Assistant](docs/home-assistant/README.md) | Delegates allowlisted smart-home reads and physical actions to a bounded family subagent on the local network | A dedicated non-admin token, exact entity allowlists, the Jeeves `home_operator`, and one-time owner approval for each action |
 
 Voice calls are also the repo's worked example of a **subagent**: a delegate that runs where the orchestrator cannot watch it, briefed with a task contract and answering with a result contract. [docs/addons.md](docs/addons.md) walks through the pattern — including why it refuses to place a call when you have not said what should happen if the goal turns out to be impossible.
@@ -928,6 +946,8 @@ The OAuth callback is intentionally public so Google can redirect to it, but it 
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | Keys for direct text or capability routes; Gemini powers the default tools, vision, and grounding routes |
 | `LLM_EXECUTOR_MODEL` | Text executor; also the default for tools/vision when they use the same provider (OpenRouter default: `google/gemini-2.5-flash`) |
 | `LLM_ADVISOR_MODEL` | Internal advisor (OpenRouter default: `anthropic/claude-sonnet-4.6`) |
+| `LLM_HEARTBEAT_PROVIDER` / `LLM_HEARTBEAT_MODEL` | Optional installation default for scheduled reviews. Set both together. A chat can override or restore this default. With no override, heartbeat inherits the tools route. |
+| `LLM_HEARTBEAT_PROTOCOL` | `chat` or `decisions`. Bison 31B and Liquid d1.3 Ultra select OpenRouter Decisions automatically. |
 | `LLM_TOOLS_PROVIDER` / `LLM_TOOLS_MODEL` | Turns with tools: Gemini direct alongside OpenRouter text, otherwise the text provider; OpenRouter is an explicit option |
 | `LLM_VISION_PROVIDER` / `LLM_VISION_MODEL` | Image analysis: same default provider rule as tools; OpenRouter is an explicit option; choose an image-capable model |
 | `LLM_SEARCH_PROVIDER` / `LLM_SEARCH_MODEL` | Gemini native grounding by default, or explicit OpenRouter web search |

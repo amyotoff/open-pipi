@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import dotenv from 'dotenv';
+import { resolveGlobalHeartbeatRoute } from '../core/heartbeat-route';
+
+export const HEARTBEAT_SETTING_KEYS = [
+    'LLM_HEARTBEAT_PROVIDER',
+    'LLM_HEARTBEAT_MODEL',
+    'LLM_HEARTBEAT_PROTOCOL',
+] as const;
 
 export const SETUP_SETTING_KEYS = [
     'LLM_PROVIDER',
@@ -13,6 +20,7 @@ export const SETUP_SETTING_KEYS = [
     'LLM_VISION_MODEL',
     'LLM_SEARCH_PROVIDER',
     'LLM_SEARCH_MODEL',
+    ...HEARTBEAT_SETTING_KEYS,
     'OWNER_TG_IDS',
     'OWNER_IDENTITIES',
     'BOT_DISPLAY_NAME',
@@ -37,6 +45,7 @@ export type SetupCredentials = Partial<Record<SetupCredentialKey, string>>;
 export interface SetupConfigPatch {
     settings?: SetupSettings;
     credentials?: SetupCredentials;
+    unsetSettings?: SetupSettingKey[];
 }
 
 export interface SetupStoredConfig {
@@ -76,6 +85,7 @@ const providerKeys = new Set<SetupSettingKey>([
     'LLM_TOOLS_PROVIDER',
     'LLM_VISION_PROVIDER',
     'LLM_SEARCH_PROVIDER',
+    'LLM_HEARTBEAT_PROVIDER',
 ]);
 const safeIdKeys = new Set<SetupSettingKey>(['BOOTSTRAP_PACK', 'BOOTSTRAP_GROUNDING']);
 const PROVIDERS = new Set(['openrouter', 'openai', 'anthropic', 'gemini']);
@@ -147,6 +157,9 @@ function validateSetting(key: SetupSettingKey, raw: unknown): string {
     if (providerKeys.has(key) && !PROVIDERS.has(value.toLowerCase())) {
         throw new SetupConfigError('invalid_value', `Invalid value for ${key}.`);
     }
+    if (key === 'LLM_HEARTBEAT_PROTOCOL' && !['chat', 'decisions'].includes(value.toLowerCase())) {
+        throw new SetupConfigError('invalid_value', `Invalid value for ${key}.`);
+    }
     if (safeIdKeys.has(key) && !SAFE_ID.test(value)) {
         throw new SetupConfigError('invalid_value', `Invalid value for ${key}.`);
     }
@@ -166,7 +179,7 @@ function validateSetting(key: SetupSettingKey, raw: unknown): string {
             throw new SetupConfigError('invalid_value', `Invalid value for ${key}.`);
         }
     }
-    return providerKeys.has(key) ? value.toLowerCase() : value;
+    return providerKeys.has(key) || key === 'LLM_HEARTBEAT_PROTOCOL' ? value.toLowerCase() : value;
 }
 
 function validateCredential(key: SetupCredentialKey, raw: unknown): string {
@@ -213,7 +226,7 @@ export function readSetupConfig(dataDir: string): SetupStoredConfig {
     };
 }
 
-function normalizePatch(patch: SetupConfigPatch): SetupStoredConfig {
+function normalizePatch(patch: SetupConfigPatch): SetupStoredConfig & { unsetSettings: Set<SetupSettingKey> } {
     const settings: SetupSettings = {};
     const credentials: SetupCredentials = {};
     for (const [key, value] of Object.entries(patch.settings || {})) {
@@ -226,7 +239,20 @@ function normalizePatch(patch: SetupConfigPatch): SetupStoredConfig {
         }
         credentials[key as SetupCredentialKey] = validateCredential(key as SetupCredentialKey, value);
     }
-    return { settings, credentials };
+    const unsetSettings = new Set<SetupSettingKey>();
+    if (patch.unsetSettings !== undefined) {
+        if (!Array.isArray(patch.unsetSettings)) {
+            throw new SetupConfigError('invalid_value', 'Settings to unset must be a list.');
+        }
+        for (const key of patch.unsetSettings) {
+            if (!settingKeys.has(key)) throw new SetupConfigError('invalid_key', 'The setup setting is not supported.');
+            if (Object.hasOwn(settings, key)) {
+                throw new SetupConfigError('invalid_value', `Cannot set and unset ${key} together.`);
+            }
+            unsetSettings.add(key);
+        }
+    }
+    return { settings, credentials, unsetSettings };
 }
 
 function mergeWithoutSilentOverwrite<T extends Record<string, string | undefined>>(
@@ -295,8 +321,34 @@ export function updateSetupConfig(
             options.overwrite === true
         ),
     };
+    let removedSetting = false;
+    for (const key of normalized.unsetSettings) {
+        if (current.settings[key] === undefined) continue;
+        if (options.overwrite !== true)
+            throw new SetupConfigError('already_configured', `${key} is already configured.`);
+        delete next.settings[key];
+        removedSetting = true;
+    }
+
+    if (
+        HEARTBEAT_SETTING_KEYS.some(
+            (key) => Object.hasOwn(normalized.settings, key) || normalized.unsetSettings.has(key)
+        )
+    ) {
+        const [provider, model, protocol] = HEARTBEAT_SETTING_KEYS;
+        try {
+            resolveGlobalHeartbeatRoute({
+                [provider]: next.settings[provider],
+                [model]: next.settings[model],
+                [protocol]: next.settings[protocol],
+            });
+        } catch (error) {
+            throw new SetupConfigError('invalid_value', (error as Error).message);
+        }
+    }
     const paths = getSetupConfigPaths(dataDir);
-    if (Object.keys(normalized.settings).length > 0) writeAtomic(paths.settings, next.settings, 0o600);
+    if (Object.keys(normalized.settings).length > 0 || removedSetting)
+        writeAtomic(paths.settings, next.settings, 0o600);
     if (Object.keys(normalized.credentials).length > 0) writeAtomic(paths.credentials, next.credentials, 0o600);
     return next;
 }

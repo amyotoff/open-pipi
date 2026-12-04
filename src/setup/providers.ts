@@ -1,9 +1,10 @@
 import { createHash, randomBytes as nodeRandomBytes } from 'node:crypto';
+import { DEFAULT_LLM_MODELS } from '../core/llm-config';
 
 export const OPENROUTER_AUTH_URL = 'https://openrouter.ai/auth';
 export const OPENROUTER_KEY_EXCHANGE_URL = 'https://openrouter.ai/api/v1/auth/keys';
 export const OPENROUTER_CHAT_URL = 'https://openrouter.ai/api/v1/chat/completions';
-export const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.5-flash';
+export const DEFAULT_OPENROUTER_MODEL = DEFAULT_LLM_MODELS.openrouter[0];
 export const OAUTH_ATTEMPT_TTL_MS = 10 * 60 * 1000;
 
 const MAX_PROVIDER_RESPONSE_BYTES = 256 * 1024;
@@ -301,11 +302,12 @@ function parseAssistantText(data: unknown): string {
 }
 
 export async function validateOpenRouterConnection(
-    input: { apiKey: string; model?: string },
+    input: { apiKey: string; model?: string; toolsModel?: string },
     options: ProviderRequestOptions = {}
 ): Promise<OpenRouterValidation> {
     const apiKey = assertManualOpenRouterKey(input.apiKey);
     const model = input.model?.trim() || DEFAULT_OPENROUTER_MODEL;
+    const toolsModel = input.toolsModel?.trim() || model;
     const headers = {
         authorization: `Bearer ${apiKey}`,
         'content-type': 'application/json',
@@ -337,7 +339,7 @@ export async function validateOpenRouterConnection(
             method: 'POST',
             headers,
             body: JSON.stringify({
-                model,
+                model: toolsModel,
                 messages: initialMessages,
                 tools: [tool],
                 tool_choice: { type: 'function', function: { name: 'pipi_setup_probe' } },
@@ -357,7 +359,7 @@ export async function validateOpenRouterConnection(
             method: 'POST',
             headers,
             body: JSON.stringify({
-                model,
+                model: toolsModel,
                 messages: [
                     ...initialMessages,
                     toolCall.message,
@@ -383,6 +385,32 @@ export async function validateOpenRouterConnection(
             'The selected model did not return text after the tool check.',
             'Retry, or choose a model that supports text and tool calls.'
         );
+    }
+
+    if (model !== toolsModel) {
+        const text = await requestJson(
+            OPENROUTER_CHAT_URL,
+            {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    model,
+                    messages: [{ role: 'user', content: 'Reply with the single word Ready.' }],
+                    max_tokens: 64,
+                    temperature: 0,
+                }),
+            },
+            options,
+            openRouterHttpError(503)
+        );
+        if (!text.response.ok) throw openRouterHttpError(text.response.status);
+        if (!parseAssistantText(text.data)) {
+            throw new SetupProviderError(
+                'provider_response',
+                'The selected text model did not return text.',
+                'Retry, or choose a model that supports text replies.'
+            );
+        }
     }
 
     return { model, textReady: true, toolRoundTripReady: true };

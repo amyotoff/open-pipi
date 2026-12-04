@@ -434,6 +434,9 @@ export async function startSetupServer(options: SetupServerOptions): Promise<Set
                         },
                     });
                     break;
+                case '/api/models':
+                    state = await options.service.setModels(body);
+                    break;
                 case '/api/openrouter/oauth': {
                     const oauth = await options.service.beginOpenRouterOAuth(origin);
                     state = await options.service.status({ includeEphemeral: true });

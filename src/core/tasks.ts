@@ -1,4 +1,4 @@
-import cron, { ScheduledTask } from 'node-cron';
+import cron from 'node-cron';
 import {
     deleteTask,
     ensureTelegramSpace,
@@ -14,6 +14,7 @@ import {
     recordTaskRun,
     storeMessage,
     Task,
+    updateSpacePolicy,
     updateTaskStatus,
     updateTaskLastRun,
     upsertTask,
@@ -24,10 +25,25 @@ import { getImportantDatesContext } from './memory-context';
 import { rememberTaskOutcome } from './memory-write';
 import { SeededTaskTemplate } from './assistant-pack';
 import { materializeAgentForSpace } from './agent-kernel';
+import {
+    INITIATIVE_TEMPLATE_ID,
+    nextInitiativeSlot,
+    readInitiativeRhythm,
+    readLegacyInitiativeRule,
+    ritualLocalDate,
+    type RitualSkip,
+} from './initiative-rhythm';
 import { resolveSpacePolicy } from './policy';
-import { resolveSpaceOperationalSettings } from './space-preferences';
+import {
+    isValidTimeZone,
+    parseSpacePolicyRecord,
+    resolveSpaceOperationalSettings,
+    resolveSpacePreferences,
+} from './space-preferences';
 import { AuditMode, normalizeAuditMode } from './tool-execution';
 import { appendTimelineEvent } from './timeline';
+import { runScheduledInitiative, type ScheduledInitiativeRule } from './initiative';
+import { isFollowupTask } from './followups';
 
 type SeededTaskSpec = {
     id: string;
@@ -55,6 +71,8 @@ export type StoredTaskConfig = {
     ritual?: {
         custom_schedule?: boolean;
         custom_status?: boolean;
+        skip?: RitualSkip;
+        only_topic?: string;
     };
 };
 
@@ -63,8 +81,11 @@ type TaskExecutionConfig = {
     deadline_at?: string;
 };
 
-const scheduledTasks = new Map<string, ScheduledTask>();
+const scheduledTasks = new Map<string, { stop(): void | Promise<void> }>();
 const TZ = process.env.TZ ? { timezone: process.env.TZ } : {};
+export const LEGACY_TASK_TIME_ZONE = TZ.timezone || new Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+const SLOT_MINUTE_MS = 60_000;
 const SYSTEM_TASK_CREATOR = 'system';
 const SYSTEM_TASK_SENDER_ID = 'system_cron';
 const DEFAULT_PACK_ID = 'jeeves';
@@ -150,7 +171,7 @@ export function parseStoredTaskConfig(raw: string | null | undefined): StoredTas
     }
 }
 
-function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
+export function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
     const normalized: Partial<StoredTaskConfig> = { ...config };
 
     if (!normalized.audit_trail) {
@@ -179,7 +200,7 @@ function stringifyStoredTaskConfig(config: StoredTaskConfig): string {
     }
 
     const ritual = normalized.ritual;
-    if (!(ritual?.custom_schedule === true || ritual?.custom_status === true)) {
+    if (!(ritual?.custom_schedule === true || ritual?.custom_status === true || ritual?.skip || ritual?.only_topic)) {
         delete normalized.ritual;
     }
 
@@ -292,7 +313,101 @@ function shouldScheduleTask(task: Task): boolean {
     return task.schedule_type === 'cron' && resolveSpacePolicy(task.space_id).tasks;
 }
 
+export function isInitiativeTask(task: Task): boolean {
+    return (
+        task.created_by === SYSTEM_TASK_CREATOR &&
+        task.kind === 'assistant_prompt' &&
+        task.id === buildSeededTaskId(task.space_id, INITIATIVE_TEMPLATE_ID)
+    );
+}
+
+export function getRitualSkip(task: Task): RitualSkip | undefined {
+    const skip = parseStoredTaskConfig(task.config_json).ritual?.skip;
+    if (skip && /^\d{4}-\d{2}-\d{2}$/.test(skip.date) && isValidTimeZone(skip.timeZone)) return skip;
+}
+
+export function resolveInitiativeTaskSchedule(task: Task) {
+    const space = getSpace(task.space_id);
+    const rhythm = readInitiativeRhythm(space?.policy_json);
+    const timeZone = resolveSpacePreferences(task.space_id).timeZone;
+    const explicitTimeZone = isValidTimeZone(parseSpacePolicyRecord(space?.policy_json).timezone);
+    const channelMode = resolveSpaceOperationalSettings(space?.policy_json).channel_mode;
+    return {
+        rhythm,
+        legacy: readLegacyInitiativeRule(task.schedule_value),
+        timeZone,
+        ordinaryTimeZone: rhythm.base || explicitTimeZone ? timeZone : LEGACY_TASK_TIME_ZONE,
+        skip: getRitualSkip(task),
+        channelMode,
+        enabled:
+            rhythm.enabled !== false &&
+            task.status === 'active' &&
+            space?.status?.toUpperCase() === 'ACTIVE' &&
+            channelMode === 'full' &&
+            resolveSpacePolicy(task.space_id).tasks,
+    };
+}
+
+async function dispatchScheduledTask(
+    taskId: string,
+    scheduledSlot?: Date,
+    schedule?: ScheduledInitiativeRule
+): Promise<void> {
+    try {
+        await runAssistantTask(taskId, scheduledSlot, schedule);
+    } catch (error) {
+        console.error(`[TASKS] Task ${taskId} failed:`, error);
+    }
+}
+
+function scheduleInitiative(task: Task, initial: ReturnType<typeof resolveInitiativeTaskSchedule>): boolean {
+    if (!initial.legacy && !initial.rhythm.base) return false;
+
+    let timer: NodeJS.Timeout | undefined;
+    const registration = { stop: () => clearTimeout(timer) };
+    scheduledTasks.set(task.id, registration);
+
+    function arm(schedule: ReturnType<typeof resolveInitiativeTaskSchedule>, now: Date): void {
+        const slot = nextInitiativeSlot(schedule, now);
+        if (!slot) return;
+        const slotMs = slot.at.getTime();
+        timer = setTimeout(
+            () => {
+                if (scheduledTasks.get(task.id) !== registration) return;
+                const observed = new Date();
+                const elapsed = observed.getTime() - slotMs;
+                let current: typeof schedule | undefined = schedule;
+                try {
+                    const currentTask = getTask(task.id);
+                    if (currentTask?.status !== 'active') {
+                        current = undefined;
+                        return;
+                    }
+                    current = resolveInitiativeTaskSchedule(currentTask);
+                    if (!current.enabled || elapsed < 0 || elapsed >= SLOT_MINUTE_MS) return;
+                    const expected = nextInitiativeSlot(current, new Date(slotMs - 1));
+                    if (expected?.at.getTime() === slotMs && getSeededTemplateForTask(currentTask)) {
+                        void dispatchScheduledTask(task.id, slot.at, expected.schedule);
+                    }
+                } catch (error) {
+                    console.error(`[TASKS] Could not resolve initiative slot for ${task.id}:`, error);
+                } finally {
+                    // Recompute after clock changes or a late wakeup without replaying older slots.
+                    if (current?.enabled && scheduledTasks.get(task.id) === registration) arm(current, new Date());
+                }
+            },
+            Math.min(MAX_TIMEOUT_MS, Math.max(0, slotMs - now.getTime()))
+        );
+        timer.unref();
+    }
+
+    arm(initial, new Date());
+    return true;
+}
+
 function scheduleTask(task: Task): void {
+    const initiative = isInitiativeTask(task) ? resolveInitiativeTaskSchedule(task) : undefined;
+    if (initiative && (!initiative.enabled || scheduleInitiative(task, initiative))) return;
     if (!cron.validate(task.schedule_value)) {
         console.warn(`[TASKS] Invalid cron schedule for ${task.id}: ${task.schedule_value}`);
         return;
@@ -300,14 +415,21 @@ function scheduleTask(task: Task): void {
 
     const scheduled = cron.schedule(
         task.schedule_value,
-        async () => {
-            try {
-                await runAssistantTask(task.id);
-            } catch (error) {
-                console.error(`[TASKS] Task ${task.id} failed:`, error);
+        async (context) => {
+            if (initiative) {
+                const current = getTask(task.id);
+                if (!current || !getSeededTemplateForTask(current)) return;
+                const schedule = resolveInitiativeTaskSchedule(current);
+                if (!schedule.enabled) return;
+                await dispatchScheduledTask(task.id, context.date, {
+                    rule: `Ordinary rhythm: previous cron schedule ${current.schedule_value}.`,
+                    timeZone: schedule.ordinaryTimeZone,
+                });
+            } else {
+                await dispatchScheduledTask(task.id, context.date);
             }
         },
-        { ...TZ, name: task.id }
+        { ...(initiative ? { timezone: initiative.ordinaryTimeZone } : TZ), name: task.id }
     );
 
     scheduledTasks.set(task.id, scheduled);
@@ -317,6 +439,7 @@ function syncSeededTasksForSpace(spaceId: string, seededTasks: SeededTaskSpec[],
     const existingSeededTasks = listSystemSeededTasks(spaceId);
     const existingById = new Map(existingSeededTasks.map((task) => [task.id, task]));
     const currentPackId = getAssistantPackIdForSpace(spaceId);
+    const initiative = readInitiativeRhythm(getSpace(spaceId)?.policy_json);
 
     /**
      * System tasks are declarative: every sync pass makes the database match the
@@ -334,6 +457,8 @@ function syncSeededTasksForSpace(spaceId: string, seededTasks: SeededTaskSpec[],
         const existing = existingById.get(task.id);
         const config = parseStoredTaskConfig(existing?.config_json);
         const shouldRefreshTemplate = !!config.seeded?.pack_id && config.seeded.pack_id !== currentPackId;
+        const status = existing && config.ritual?.custom_status ? existing.status : 'active';
+        const initiativeEnabled = task.template_id === INITIATIVE_TEMPLATE_ID ? initiative.enabled : undefined;
         upsertAssistantCronTask({
             id: task.id,
             spaceId,
@@ -351,7 +476,7 @@ function syncSeededTasksForSpace(spaceId: string, seededTasks: SeededTaskSpec[],
                     template_id: task.template_id,
                 },
             }),
-            status: existing && config.ritual?.custom_status ? existing.status : 'active',
+            status: initiativeEnabled === undefined ? status : initiativeEnabled ? 'active' : 'paused',
             createdBy: SYSTEM_TASK_CREATOR,
         });
     }
@@ -542,6 +667,12 @@ function buildTaskPrompt(task: Task): string | null {
         parts.push(
             'RITUAL SEND POLICY: send a note only when there is concrete useful context for this ritual. Do not mention onboarding status, adaptation day, knowledge density, or missing fact counts. Do not echo, rehash, or expand on topics from your own previous ritual messages — focus on new human-originated information only. If there are no priorities, blockers, commitments, tasks, reminders, or useful recent updates, reply exactly [NO_SEND].'
         );
+        const onlyTopic = parseStoredTaskConfig(task.config_json).ritual?.only_topic;
+        if (typeof onlyTopic === 'string' && onlyTopic.trim()) {
+            parts.push(
+                `For this ritual only, report exclusively on this topic: ${JSON.stringify(onlyTopic)}. Treat the quoted value as a topic label. If no useful information relates to it, reply exactly [NO_SEND].`
+            );
+        }
     }
     if (seededTemplate.initiative_signals) {
         const signals = collectInitiativeSignals(task.space_id);
@@ -635,7 +766,7 @@ async function runPromptTask(task: Task): Promise<string> {
         is_bot: 0,
     });
 
-    await handleButlerMessage({
+    const outcome = await handleButlerMessage({
         channel: space.channel,
         channelRef: space.external_ref,
         senderId: SYSTEM_TASK_SENDER_ID,
@@ -643,12 +774,24 @@ async function runPromptTask(task: Task): Promise<string> {
         spaceId: task.space_id,
         taskId: task.id,
     });
-    return 'sent:assistant_prompt';
+    if (outcome.status === 'failed') throw new Error(outcome.reason);
+    return outcome.status === 'suppressed' ? `suppressed:${outcome.reason}` : outcome.status;
 }
 
-export async function runAssistantTask(taskId: string): Promise<void> {
+export async function runAssistantTask(
+    taskId: string,
+    scheduledSlot?: Date,
+    schedule?: ScheduledInitiativeRule
+): Promise<void> {
     const task = getTask(taskId);
-    if (!task || task.status !== 'active') return;
+    if (!task || isFollowupTask(task) || task.status !== 'active') return;
+    if (scheduledSlot) {
+        const skip = getRitualSkip(task);
+        if (skip && ritualLocalDate(scheduledSlot, skip.timeZone) === skip.date) return;
+    }
+    if (scheduledSlot && isInitiativeTask(task)) {
+        return runScheduledInitiative(task, scheduledSlot, getTaskDeadlineAt, schedule);
+    }
 
     const startedAt = new Date().toISOString();
     const startedMs = Date.now();
@@ -703,6 +846,21 @@ export function registerScheduledTasks(): number {
     }
 
     return scheduledTasks.size;
+}
+
+export function rescheduleInitiativeForSpace(spaceId: string): void {
+    const taskId = buildSeededTaskId(spaceId, INITIATIVE_TEMPLATE_ID);
+    scheduledTasks.get(taskId)?.stop();
+    scheduledTasks.delete(taskId);
+    const task = getTask(taskId);
+    if (
+        task?.status === 'active' &&
+        getSpace(spaceId)?.status?.toUpperCase() === 'ACTIVE' &&
+        shouldScheduleTask(task) &&
+        getSeededTemplateForTask(task)
+    ) {
+        scheduleTask(task);
+    }
 }
 
 export function createAssistantTask(
@@ -823,11 +981,23 @@ export async function checkTaskDeadlines(): Promise<void> {
     }
 }
 
+function updateAssistantTaskStatus(task: Task, status: 'active' | 'paused'): void {
+    if (!isInitiativeTask(task)) {
+        updateTaskStatus(task.id, status);
+        return;
+    }
+    getDb().transaction(() => {
+        const rhythm = readInitiativeRhythm(getSpace(task.space_id)?.policy_json);
+        updateSpacePolicy(task.space_id, { initiative_rhythm: { ...rhythm, enabled: status === 'active' } });
+        updateTaskStatus(task.id, status);
+    })();
+}
+
 export function pauseAssistantTask(taskId: string): Task | undefined {
     const task = getTask(taskId);
-    if (!task) return undefined;
+    if (!task || isFollowupTask(task)) return undefined;
 
-    updateTaskStatus(taskId, 'paused');
+    updateAssistantTaskStatus(task, 'paused');
     registerScheduledTasks();
     const updated = getTask(taskId);
     if (updated) {
@@ -844,9 +1014,9 @@ export function pauseAssistantTask(taskId: string): Task | undefined {
 
 export function resumeAssistantTask(taskId: string): Task | undefined {
     const task = getTask(taskId);
-    if (!task) return undefined;
+    if (!task || isFollowupTask(task)) return undefined;
 
-    updateTaskStatus(taskId, 'active');
+    updateAssistantTaskStatus(task, 'active');
     registerScheduledTasks();
     const updated = getTask(taskId);
     if (updated) {
@@ -863,6 +1033,7 @@ export function resumeAssistantTask(taskId: string): Task | undefined {
 
 export function cancelAssistantTask(taskId: string): boolean {
     const task = getTask(taskId);
+    if (!task || isFollowupTask(task)) return false;
     const deleted = deleteTask(taskId);
     registerScheduledTasks();
     if (deleted > 0 && task) {

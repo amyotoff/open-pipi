@@ -9,7 +9,15 @@
  */
 
 import { SpanKind } from '@opentelemetry/api';
-import { getParticipantIdentity, getSpace, logEvent, storeMessage, updateVoiceTranscript, type Space } from '../db';
+import {
+    getParticipantIdentity,
+    getSpace,
+    listGroundingOverrides,
+    logEvent,
+    storeMessage,
+    updateVoiceTranscript,
+    type Space,
+} from '../db';
 import { isOwner } from '../config';
 import { buildChannelPersonId, sendChannelMessageNow } from '../channels/runtime';
 import { listPendingApprovalDetails, recordApprovalResponse } from '../utils/approvals';
@@ -19,12 +27,15 @@ import { evaluateAuthorityGuard } from '../core/authority-guard';
 import { addSpanAttributes, addSpanEvent, recordInboundMessage, withSpan } from '../observability';
 import { resolveSpaceOperationalSettings } from '../core/space-preferences';
 import { handleButlerMessage, handleButlerPhoto } from '../agents/butler';
+import { beginForegroundTurn } from '../core/space-turns';
 import { resolveTransportBinding } from './binding-resolver';
 import { resolveParticipant } from './participant-resolver';
 import { evaluateParticipation, shouldHandlePrimaryGroupMessage } from './participation';
 import { getTransport } from '../transports/registry';
 import { markDialogueAccepted } from '../setup/dialogue-evidence';
 import { transcribeVoice } from '../core/voice-transcription';
+import { MESSAGE_REACTION_RULE, readMessageReactionPreference, type IncomingReaction } from '../core/message-reactions';
+import { isStandaloneThanks } from '../core/assistant-reply';
 import type { IncomingAttachment, IncomingMessage } from '../transports/types';
 
 const ACCESS_DENIED_REPLY = 'Sorry. I only work with approved users.';
@@ -41,6 +52,53 @@ export interface HandleIncomingOptions {
 
 function readImageAttachment(message: IncomingMessage): IncomingAttachment | undefined {
     return message.content.attachments?.find((attachment) => attachment.type === 'image');
+}
+
+function incomingReaction(message: IncomingMessage, spaceId: string): IncomingReaction | undefined {
+    if (
+        message.sender.isBot ||
+        message.content.attachments?.length ||
+        (message.endpoint.type !== 'direct' && !message.addressedToAssistant)
+    ) {
+        return undefined;
+    }
+
+    const adapter = getTransport(message.transport);
+    if (!adapter?.react) return undefined;
+
+    const text = message.content.text || '';
+    const currentPreference = readMessageReactionPreference(text);
+    const readStandingPreference = () =>
+        listGroundingOverrides(spaceId, { subject: MESSAGE_REACTION_RULE })
+            .find(({ kind }) => kind === 'rule')
+            ?.content.toLowerCase();
+    const standingPreference = readStandingPreference();
+    if (currentPreference === 'off' || standingPreference === 'off') return undefined;
+
+    const destination = {
+        endpointId: message.endpoint.id,
+        endpointType: message.endpoint.type,
+        threadId: message.threadId,
+    };
+    const { transportMessageId, correlationId } = message;
+    let attempted = false;
+    return {
+        requiresText: /[?¿؟？]/u.test(text) || currentPreference === 'sparse',
+        allowProgress: currentPreference !== 'sparse' && standingPreference !== 'sparse',
+        async send(emoji, signal) {
+            if (attempted) return false;
+            attempted = true;
+            try {
+                const preference = readStandingPreference();
+                if (preference === 'off' || (emoji === '👀' && preference === 'sparse')) return false;
+                if (await adapter.react?.(destination, transportMessageId, emoji, signal)) return true;
+            } catch {
+                // A failed reaction cannot fail the turn or block the text reply.
+            }
+            if (!signal?.aborted) logInfo('GATEWAY', 'reaction_undelivered', { correlation_id: correlationId });
+            return false;
+        },
+    };
 }
 
 /**
@@ -77,7 +135,7 @@ async function resolveRoutedApproval(input: {
     participantId: string;
     content: string;
     options?: HandleIncomingOptions;
-}): Promise<{ content: string; handled: boolean }> {
+}): Promise<{ content: string; handled: boolean; hasApproval: boolean }> {
     const { message, spaceId, participantId } = input;
     const rawText = message.content.text || '';
     const approvalScope = { spaceId, chatId: message.endpoint.id, userId: participantId };
@@ -120,7 +178,7 @@ async function resolveRoutedApproval(input: {
         content = `[SYSTEM] User denied sensitive actions: ${approval.denied.join(', ')}.\n${content}`;
     }
 
-    if (!approval.continuations?.length) return { content, handled: false };
+    if (!approval.continuations?.length) return { content, handled: false, hasApproval: pendingTools.size > 0 };
 
     const results = await executeApprovedToolContinuations(approval.continuations, {
         userId: participantId,
@@ -131,7 +189,7 @@ async function resolveRoutedApproval(input: {
     });
     const response = formatApprovedToolContinuationReply(results) || 'The approved action could not be completed.';
     await reply(message, response, input.options);
-    return { content, handled: true };
+    return { content, handled: true, hasApproval: true };
 }
 
 function persist(input: { message: IncomingMessage; space: Space; participantId: string; content: string }): {
@@ -172,6 +230,7 @@ function resolveReplyTargetParticipantId(message: IncomingMessage): string | und
  * racing deliveries of the same event therefore still produce one run.
  */
 export async function handleIncoming(message: IncomingMessage, options?: HandleIncomingOptions): Promise<void> {
+    let finishTurn: (() => void) | undefined;
     await withSpan(
         'gateway.message',
         {
@@ -311,6 +370,12 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             addSpanAttributes({ 'app.channel_mode': settings.channel_mode });
             if (settings.channel_mode !== 'full') return;
 
+            const standaloneThanks =
+                !message.sender.isBot &&
+                !message.content.attachments?.length &&
+                isStandaloneThanks(text, message.addressedToAssistant);
+
+            finishTurn = beginForegroundTurn(space.id);
             if (voice) {
                 if (!participation.isDirect && !participation.isPrimaryGroup) return;
                 let transcript: string | null = null;
@@ -423,6 +488,8 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                     text: content,
                     spaceId: space.id,
                     correlationId: message.correlationId,
+                    quietOnModelFailure: standaloneThanks && !approval.hasApproval,
+                    reaction: approval.hasApproval ? undefined : incomingReaction(message, space.id),
                 });
                 return;
             }
@@ -444,6 +511,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
             addSpanAttributes({ 'app.primary_group_handled': shouldHandle });
             if (!shouldHandle) return;
 
+            let hasApproval = false;
             if (message.addressedToAssistant) {
                 const approval = await resolveRoutedApproval({
                     message,
@@ -454,6 +522,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 });
                 if (approval.handled) return;
                 content = approval.content;
+                hasApproval = approval.hasApproval;
             }
 
             await handleButlerMessage({
@@ -463,8 +532,10 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 text: content,
                 spaceId: space.id,
                 correlationId: message.correlationId,
+                quietOnModelFailure: standaloneThanks && !hasApproval && message.addressedToAssistant === true,
+                reaction: hasApproval ? undefined : incomingReaction(message, space.id),
                 ...(participation.groupMode === 'external' ? { suppressNoSend: true } : {}),
             });
         }
-    );
+    ).finally(() => finishTurn?.());
 }

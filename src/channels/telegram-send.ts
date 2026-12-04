@@ -9,6 +9,7 @@ import { TELEGRAM_BOT_TOKEN, HOUSEHOLD_CHAT_ID } from '../config';
 import { formatTelegramText } from './telegram-format';
 import type { FileOptions, MessageOptions, SendResult } from './_types';
 import { bot } from './telegram-bot';
+import type { MessageReaction } from '../transports/types';
 
 const pinTimers = new Map<string, NodeJS.Timeout>();
 
@@ -100,4 +101,43 @@ export async function sendTypingAction(chatId: string) {
     } catch {
         // Non-critical
     }
+}
+
+export async function setTelegramMessageReaction(
+    chatId: string,
+    messageId: string,
+    emoji: MessageReaction,
+    signal?: AbortSignal
+): Promise<boolean> {
+    const id = Number(messageId);
+    if (!TELEGRAM_BOT_TOKEN || !/^[1-9]\d*$/.test(messageId) || !Number.isSafeInteger(id)) return false;
+
+    // Retry an idempotent set once for transient network or Telegram server errors.
+    // A user may get their answer while this runs, so stop when work finishes.
+    for (let attempt = 0; attempt < 2 && !signal?.aborted; attempt++) {
+        const timeout = AbortSignal.timeout(1_500);
+        const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        try {
+            return await bot.telegram.callApi(
+                'setMessageReaction',
+                { chat_id: chatId, message_id: id, reaction: [{ type: 'emoji', emoji }] },
+                // Telegraf declares the older abort-controller shim. Its HTTP
+                // client also accepts Node's native AbortSignal.
+                { signal: requestSignal as NonNullable<Parameters<typeof bot.telegram.callApi>[2]>['signal'] }
+            );
+        } catch (error) {
+            // Rejections, including chats that disable reactions and rate limits,
+            // should not trigger another request.
+            if (
+                error &&
+                typeof error === 'object' &&
+                'code' in error &&
+                typeof error.code === 'number' &&
+                error.code < 500
+            ) {
+                return false;
+            }
+        }
+    }
+    return false;
 }

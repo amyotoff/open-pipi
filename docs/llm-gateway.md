@@ -61,6 +61,38 @@ This split uses OpenRouter, Anthropic and Gemini keys for their respective capab
 
 A Gemini-only installation must add **`LLM_PROVIDER=gemini`** to retain its direct routes, or configure `OPENROUTER_API_KEY` for text while keeping Gemini for native capabilities. `GEMINI_EXECUTOR_MODEL` remains a fallback for Gemini routes, and `GEMINI_ADVISOR_MODEL` for a Gemini text advisor; the corresponding `LLM_*_MODEL` overrides take precedence. Existing `.env` files and production configuration are not rewritten by this change. New installs should copy the public `config.example` template, as shown in the installation guide. The legacy `.env.example` is retained unchanged; verify the selected routes with `pnpm setup:check -- --json`.
 
+### Choose models in local setup
+
+Run `pnpm setup` and open **Connect AI → Models**. A fresh guided installation uses one main model for chat, tools and scheduled initiative. You can choose a different main model or give heartbeat its own model. Its options include Bison 31B, Liquid D1.3 Ultra and a custom provider model ID. The main model must support text and tools. OpenRouter validates both when you connect a key or change the main model on a connected installation.
+
+If an existing installation uses different models for chat and tools, the panel shows that split. Choosing a new main model applies it to both. Selecting only heartbeat preserves the split. Choosing inheritance for heartbeat follows the existing tools route. Advisor, vision and search retain their configuration described above.
+
+Model selections live in the installation's `setup-settings.json`. Operator environment settings retain precedence. Stop the runtime before editing the installation in setup. A space-specific heartbeat override still takes precedence in that chat.
+
+### Scheduled heartbeat model
+
+The `initiative` ritual chooses its heartbeat decision model independently of the models used for chat, tools, advisor, vision and search. A space override takes precedence over the server heartbeat default. With neither setting, the heartbeat inherits the existing tools provider and model.
+
+To select **Bison 31B** or **Liquid d1.3 Ultra** from chat, you need permission to manage rituals and change the space policy. The selected provider receives evidence from the space for each review. The ritual accepts the presets `bison-31b` and `liquid-d1.3-ultra`. Ask PiPi which model initiative is using to see the effective provider, model ID, protocol and source. The same permissions let you restore the server default.
+
+| Preset | OpenRouter model ID | Protocol |
+| --- | --- | --- |
+| `bison-31b` | `baseten/bison-1` | [Decisions](https://openrouter.ai/baseten/bison-1) |
+| `liquid-d1.3-ultra` | `liquid/d1.3-ultra` | [Decisions](https://openrouter.ai/liquid/d1.3-ultra) |
+
+Both use the existing `OPENROUTER_API_KEY`. The Decisions API returns choices and probabilities. For an `ACT` or `ASK` that needs a visible message, the existing executor writes the text. A heartbeat that waits, finishes, investigates or stays silent does not call the writer.
+
+For a server-wide default, set both variables in the deployment environment.
+
+```dotenv
+LLM_HEARTBEAT_PROVIDER=openrouter
+LLM_HEARTBEAT_MODEL=liquid/d1.3-ultra
+```
+
+For a different compatible model, use its exact provider ID in the environment or pass `heartbeat_model` with `provider` and `model` to `ritual_configure` for `initiative`. The two presets automatically select the Decisions protocol. For another OpenRouter Decisions model, specify `protocol: decisions` in the tool arguments or set `LLM_HEARTBEAT_PROTOCOL=decisions` in the environment. Other routes use the chat protocol by default. For example, Liquid’s generative [LFM2.5-24B-A2B](https://openrouter.ai/liquid/lfm-2.5-24b-a2b) uses `liquid/lfm-2.5-24b-a2b` on the chat route.
+
+Saving a space override checks its provider, ID format, protocol and required key. The selected provider confirms catalog availability and account access on the first review that uses the model. An unavailable heartbeat model fails that review without substituting a different model.
+
 ### Search is a separate capability
 
 `LLM_SEARCH_PROVIDER` accepts `openrouter` or `gemini` and defaults to Gemini direct for native grounding, independently of the text provider. `LLM_SEARCH_MODEL` overrides the selected route's default. The search route needs its own corresponding key only when used; it does not block text startup.
