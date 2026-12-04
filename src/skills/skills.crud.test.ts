@@ -68,6 +68,30 @@ describe('CRUD skills', () => {
         expect(await skill.handlers.shopping_remove({ item_id: 1 }, homeContext)).toContain('Removed shopping item #1');
     });
 
+    it('matches shopping names within the space and marks all pending items without deleting history', async () => {
+        const { default: skill } = await loadSkill<any>('./shopping.skill');
+        const home = { chatId: 'home', userId: '111' };
+        const office = { chatId: 'office', userId: '111' };
+        const { shopping_add, shopping_complete, shopping_remove, shopping_complete_all } = skill.handlers;
+
+        await shopping_add({ item: 'Молоко' }, home);
+        await shopping_add({ item: 'Молоко' }, office);
+        expect(await shopping_complete({ item: ' МОЛОКО ' }, home)).toContain('Marked');
+        await shopping_add({ item: 'Bread', quantity: '1 loaf' }, home);
+        await shopping_add({ item: 'Bread', quantity: '2 loaves' }, home);
+        await shopping_add({ item: 'Tea' }, home);
+        expect(await shopping_remove({ item: 'Tea' }, home)).toContain('Removed');
+        expect(await shopping_complete({ item: 'bread' }, home)).toContain('Multiple shopping items');
+        expect(await shopping_complete_all({}, home)).toContain('Marked 2 shopping item(s)');
+        expect(await shopping_complete_all({}, home)).toContain('Nothing changed');
+        expect(db.prepare('SELECT space_id, purchased FROM shopping_list ORDER BY id').all()).toEqual([
+            { space_id: 'telegram:home', purchased: 1 },
+            { space_id: 'telegram:office', purchased: 0 },
+            { space_id: 'telegram:home', purchased: 1 },
+            { space_id: 'telegram:home', purchased: 1 },
+        ]);
+    });
+
     it('todos skill supports add/list/complete/remove', async () => {
         const { default: skill } = await loadSkill<any>('./todos.skill');
         const teamContext = { chatId: 'chat-1', userId: '111' };

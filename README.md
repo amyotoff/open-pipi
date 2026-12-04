@@ -139,6 +139,11 @@ setup or manage the current installation.
 
 Image analysis and web search may need additional [provider configuration](docs/llm-gateway.md).
 
+Telegram voice messages are opt-in. Set `PIPI_TELEGRAM_VOICE_MODEL` to an audio-capable
+Gemini model and configure `GEMINI_API_KEY` to send voice audio to Gemini for transcription.
+Approved senders can submit recordings up to 3 minutes and 8 MiB in supported chats.
+Transcripts are stored in conversation history and follow the same routing and approvals as text.
+
 Language, time zone, a few facts about you, and a current task are optional. Private context is
 saved only when you choose to save it; changes made while PiPi is running apply after restart.
 Tell PiPi how to change its tone and standing rules in conversation. Use `/pack` to see installed
@@ -1068,13 +1073,19 @@ Useful scripts:
 | `pnpm test:evaluator` | Minimal operational evaluator |
 | `pnpm test:watch` | Watch mode |
 | `pnpm verify` | Complete local quality gate |
-| `pnpm release:check` | Quality gate plus high-severity production dependency audit |
+| `pnpm release:check` | Quality gate plus moderate-or-higher production dependency audit |
 | `pnpm bootstrap` | Description to grounding bootstrap flow |
 | `pnpm content:check` | Validate installable packs and groundings |
 | `pnpm content:new` | Scaffold a pack or grounding without overwriting content |
 | `pnpm setup` | Guided local AI, Telegram, and owner setup |
 | `pnpm setup:check` | Read-only first-run and configuration diagnostics |
 | `pnpm backup:restore` | Restore a runtime backup by id, path, `latest`, or `latest-healthy` |
+
+### Dependency security checks
+
+CI and `pnpm release:check` fail on production dependency advisories rated moderate or higher. To run only the audit, use `pnpm audit --prod --audit-level=moderate`.
+
+The dependency overrides require patched `qs` 6.16.0+ for HTTP query/body parsing and `music-metadata` 11.16.0+ for the optional WhatsApp adapter's media parsing. Keep `package.json` and `pnpm-lock.yaml` together when updating these constraints, install with `pnpm install --frozen-lockfile`, and rerun `pnpm verify` and the audit. A passing audit reflects the advisories known at the time of the check.
 
 ## Current Direction
 

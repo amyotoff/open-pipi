@@ -44,6 +44,7 @@ export interface TelegramMessage {
     text?: string;
     caption?: string;
     photo?: TelegramPhotoSize[];
+    voice?: { file_id: string; file_unique_id?: string; file_size?: number; duration: number };
     message_thread_id?: number | string;
     from?: TelegramUser;
     reply_to_message?: TelegramMessage;
@@ -163,7 +164,17 @@ export function normalizeTelegramMessage(input: TelegramNormalizerInput): Incomi
     const endpointId = String(chatId);
     const text = readTelegramText(input.message);
     const photo = normalizePhotoAttachment(input.message);
-    const attachments = photo ? [photo] : [];
+    const voice = input.message.voice;
+    const attachments: IncomingAttachment[] = photo ? [photo] : [];
+    if (voice?.file_id) {
+        attachments.push({
+            id: voice.file_unique_id || voice.file_id,
+            type: 'voice',
+            mimeType: 'audio/ogg',
+            sizeBytes: voice.file_size,
+            metadata: { fileId: voice.file_id, duration: voice.duration },
+        });
+    }
 
     if (!text && attachments.length === 0) return null;
 
