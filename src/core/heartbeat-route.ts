@@ -6,6 +6,8 @@ export const HEARTBEAT_PRESETS = {
     'liquid-d1.3-ultra': 'liquid/d1.3-ultra',
 } as const;
 
+const decisionsModels = new Set<string>(Object.values(HEARTBEAT_PRESETS));
+
 export type HeartbeatProtocol = 'decisions' | 'chat';
 export type HeartbeatRoute = { provider: LLMProvider; model: string; protocol: HeartbeatProtocol };
 
@@ -24,7 +26,7 @@ export function parseHeartbeatRoute(value: unknown): HeartbeatRoute {
         throw new Error('Use a specific model ID from the heartbeat provider catalog.');
     }
 
-    const nativeDecisions = Object.values(HEARTBEAT_PRESETS).some((preset) => preset === id);
+    const nativeDecisions = decisionsModels.has(id);
     if (protocol !== undefined && protocol !== 'decisions' && protocol !== 'chat') {
         throw new Error('Heartbeat protocol must be decisions or chat.');
     }
@@ -51,5 +53,11 @@ export function resolveGlobalHeartbeatRoute(env: NodeJS.ProcessEnv): HeartbeatRo
     }
 
     const { toolsProvider, toolsModel } = resolveLlmConfig(env);
-    return { ...parseHeartbeatRoute({ provider: toolsProvider, model: toolsModel }), source: 'tools' };
+    // The existing tools route may use provider aliases that are not valid explicit heartbeat choices.
+    return {
+        provider: toolsProvider,
+        model: toolsModel,
+        protocol: toolsProvider === 'openrouter' && decisionsModels.has(toolsModel) ? 'decisions' : 'chat',
+        source: 'tools',
+    };
 }

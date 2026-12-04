@@ -34,6 +34,23 @@ describe('heartbeat routes', () => {
         ).toMatchObject({ provider: 'openrouter', model: 'openai/gpt-4.1-mini', source: 'tools' });
     });
 
+    it('inherits a provider alias while requiring a specific model for explicit heartbeat choices', () => {
+        const env = { ...keys, LLM_TOOLS_PROVIDER: 'openrouter', LLM_TOOLS_MODEL: 'openrouter/auto' };
+        expect(resolveHeartbeatModel('work', env)).toEqual({
+            provider: 'openrouter',
+            model: 'openrouter/auto',
+            protocol: 'chat',
+            source: 'tools',
+        });
+        expect(() =>
+            resolveHeartbeatModel('work', {
+                ...env,
+                LLM_HEARTBEAT_PROVIDER: 'openrouter',
+                LLM_HEARTBEAT_MODEL: env.LLM_TOOLS_MODEL,
+            })
+        ).toThrow('specific model ID');
+    });
+
     it.each([
         ['bison-31b', 'baseten/bison-1'],
         ['liquid-d1.3-ultra', 'liquid/d1.3-ultra'],

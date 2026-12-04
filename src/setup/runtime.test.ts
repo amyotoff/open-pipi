@@ -194,15 +194,18 @@ describe('setup runtime lifecycle', () => {
         expect(runtime.writes).toHaveLength(0);
     });
 
-    it('allows background mode when its persistent setup configuration matches', async () => {
+    it('allows background mode when the persistent configuration matches and heartbeat inherits a tools alias', async () => {
         const persistent = {
             LLM_PROVIDER: 'openrouter',
             LLM_TOOLS_PROVIDER: 'openrouter',
+            LLM_TOOLS_MODEL: 'openrouter/auto',
             OPENROUTER_API_KEY: 'persistent-secret',
             TELEGRAM_BOT_TOKEN: 'persistent-token',
             OWNER_TG_IDS: '77',
         };
         expect(backgroundConfigurationMismatches(persistent, persistent)).toEqual([]);
+        const exported = { ...persistent, LLM_TOOLS_MODEL: 'openai/gpt-4.1-mini' };
+        expect(backgroundConfigurationMismatches(exported, persistent)).toEqual(['LLM_TOOLS_MODEL']);
         const runtime = harness('linux', [stopped(), stopped(), ready('background')], {
             effective: () => persistent,
             persistent: () => persistent,
