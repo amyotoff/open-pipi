@@ -173,9 +173,11 @@ describe('channels/telegram', () => {
 
         await telegram.startTelegramBot();
         expect(callApi).toHaveBeenCalledWith('getUpdates', { timeout: 0 }, undefined);
-        rejectPolling(new Error('409 with bot token in request'));
+        const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+        rejectPolling(Object.assign(new Error('sensitive request URL'), { response: { error_code: 409 } }));
         await new Promise((resolve) => setTimeout(resolve, 0));
 
+        expect(errorLog).toHaveBeenCalledExactlyOnceWith('[BOT] Telegram polling stopped', 409);
         expect(onFailure).toHaveBeenCalledTimes(1);
         expect(telegram.isTelegramBotLaunched()).toBe(false);
     });

@@ -3485,6 +3485,19 @@ export function clearMessagesForSpace(spaceId: string): void {
 // Event Log
 // ==========================================
 
+// Pace repeated successful starts without delaying a normal restart or trusting a clock jump.
+export function restartDelayMs(now = Date.now()): number {
+    const starts = getDb()
+        .prepare("SELECT timestamp FROM event_log WHERE event_type = 'reboot' ORDER BY id DESC LIMIT 3")
+        .pluck()
+        .all() as string[];
+    if (starts.length !== 3) return 0;
+    const [latest, previous, oldest] = starts.map((value) => now - Date.parse(value));
+    return latest >= 0 && latest <= previous && previous <= oldest && oldest < 180_000
+        ? Math.max(0, 60_000 - latest)
+        : 0;
+}
+
 export function logEvent(event_type: string, details: Record<string, any>): void {
     getDb()
         .prepare(

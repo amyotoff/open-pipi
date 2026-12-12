@@ -1,5 +1,6 @@
 import { OLLAMA_URL, OLLAMA_MODEL } from '../config';
 import { logTokenUsage } from '../db';
+import { guardLLMCall, isKillSwitchActive } from './healthcheck';
 
 let ollamaAvailable: boolean | null = null;
 let lastCheck = 0;
@@ -7,9 +8,8 @@ const CHECK_INTERVAL_MS = 60_000; // Re-check availability every 60s
 
 /** Fast local generation for routing decisions. Never falls back to a paid model. */
 export async function classifyWithOllama(prompt: string, timeoutMs: number = 2000): Promise<string | null> {
+    if (guardLLMCall()) return null;
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), timeoutMs);
         const res = await fetch(`${OLLAMA_URL}/api/generate`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -19,9 +19,8 @@ export async function classifyWithOllama(prompt: string, timeoutMs: number = 200
                 stream: false,
                 options: { temperature: 0 },
             }),
-            signal: controller.signal,
+            signal: AbortSignal.timeout(timeoutMs),
         });
-        clearTimeout(timeout);
         if (!res.ok) return null;
 
         const data = await res.json();
@@ -43,13 +42,9 @@ export async function isOllamaAvailable(): Promise<boolean> {
     }
 
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 3000);
-
         const res = await fetch(`${OLLAMA_URL}/api/tags`, {
-            signal: controller.signal,
+            signal: AbortSignal.timeout(3000),
         });
-        clearTimeout(timeout);
 
         ollamaAvailable = res.ok;
         lastCheck = now;
@@ -69,6 +64,7 @@ export async function processWithOllama(
     prompt: string,
     systemPrompt?: string
 ): Promise<{ text: string; fromOllama: boolean; modelUnavailable?: true }> {
+    if (isKillSwitchActive()) return { text: '', fromOllama: false, modelUnavailable: true };
     const available = await isOllamaAvailable();
 
     if (!available) {
@@ -76,10 +72,8 @@ export async function processWithOllama(
         return fallbackToLLM(prompt, systemPrompt);
     }
 
+    if (guardLLMCall()) return { text: '', fromOllama: false, modelUnavailable: true };
     try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 30000);
-
         const body: any = {
             model: OLLAMA_MODEL,
             prompt,
@@ -93,9 +87,8 @@ export async function processWithOllama(
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
-            signal: controller.signal,
+            signal: AbortSignal.timeout(30000),
         });
-        clearTimeout(timeout);
 
         if (!res.ok) {
             console.warn(`[OLLAMA] HTTP ${res.status}, falling back to LLM`);

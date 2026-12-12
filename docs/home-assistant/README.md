@@ -32,6 +32,14 @@ configured [automation](https://www.home-assistant.io/docs/automation/trigger/).
 group or template entities, or entities connected to unsafe automations. Review the downstream
 behavior in Home Assistant before adding an entity to the control allowlist.
 
-Home Assistant accepting a service request does not prove the physical device moved. Open PiPi reads
-the entity again and reports `accepted` and `verified` separately. Timed-out mutations are never
-retried automatically because their result is unknown.
+Open PiPi keeps immediate control out of the tools offered for common conditional and delayed
+requests in English and Russian. This language check cannot recognize every phrasing. Review the
+device, action and timing before confirming. The integration does not schedule physical actions.
+
+After confirmation, Open PiPi reads the exact entity and proceeds only when it reports `on` or
+`off`. It sends one service request. If the reported state lags, it checks up to four times with
+short pauses. A read error ends verification. Zero brightness expects `off`.
+
+The reply distinguishes acceptance from a matching state reported by Home Assistant. Neither is
+independent proof of a physical change. If the outcome is unknown, check the device before making
+another request. Open PiPi never retries the write automatically.

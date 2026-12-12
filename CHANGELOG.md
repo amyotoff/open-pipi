@@ -4,6 +4,13 @@ All notable changes to Open PiPi will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Route tool requests even when they start with a greeting. Local model calls honor the kill switch and usage limits.
+- Check the exact Home Assistant entity before sending an approved command. Verify delayed changes with bounded reads and return a short confirmation.
+- Keep unsuccessful tool results in error logs and distinguish successful reads from errors mentioned in the data.
+- Keep startup announcements in local logs, slow down repeated starts and log only the Telegram error code if polling stops.
+
 ## [2.5.0] — PiPi 2.5 Xmass (December 2026)
 
 Xmass follows v2.9.0 and uses the Git tag `v2.5.0`. The July 2026 entry below records an earlier untagged release with the same package number.

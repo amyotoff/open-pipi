@@ -506,6 +506,24 @@ describe('db module', () => {
         expect(participant.trust_flags.can_change_policies).toBe(true);
     });
 
+    it('paces a burst of starts only for the remaining cooldown', async () => {
+        const dbModule = await loadDbModule();
+        dbModule.initDatabase();
+        const now = Date.now();
+        const insert = dbModule.getDb().prepare("INSERT INTO event_log (event_type, timestamp) VALUES ('reboot', ?)");
+        const start = (offset: number) => insert.run(new Date(now + offset).toISOString());
+        start(-200_000);
+        start(-70_000);
+        expect(dbModule.restartDelayMs(now)).toBe(0);
+        start(-42_000);
+        expect(dbModule.restartDelayMs(now)).toBe(0);
+        start(-10_000);
+        dbModule.logEvent('other', {});
+        expect(dbModule.restartDelayMs(now)).toBe(50_000);
+        expect(dbModule.restartDelayMs(now + 50_000)).toBe(0);
+        expect(dbModule.restartDelayMs(now - 15_000)).toBe(0);
+    });
+
     it('logs events and token usage', async () => {
         const dbModule = await loadDbModule();
         dbModule.initDatabase();

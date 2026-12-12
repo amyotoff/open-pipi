@@ -334,7 +334,11 @@ export class HomeAssistantClient {
     async getState(entityId: string): Promise<HomeAssistantState> {
         const allowedId = this.assertReadable(entityId);
         const state = await this.request(`/api/states/${encodeURIComponent(allowedId)}`);
-        return sanitizeState(state, this.config.controlEntities);
+        const result = sanitizeState(state, this.config.controlEntities);
+        if (result.entity_id !== allowedId) {
+            throw new HomeAssistantError('Home Assistant returned a different entity.', 'invalid_response');
+        }
+        return result;
     }
 
     async listEntities(options: { domain?: string; query?: string } = {}): Promise<{
@@ -440,6 +444,10 @@ export class HomeAssistantClient {
         verification_error?: string;
     }> {
         const plan = this.planControl(entityId, action, value);
+        const before = await this.getState(plan.entityId);
+        if (before.state !== 'on' && before.state !== 'off') {
+            throw new HomeAssistantError('The device is unavailable. No command was sent.', 'device_unavailable');
+        }
         try {
             await this.request(`/api/services/${plan.domain}/${plan.service}`, {
                 method: 'POST',
@@ -453,26 +461,29 @@ export class HomeAssistantClient {
             );
         }
 
-        try {
-            const state = await this.getState(plan.entityId);
-            const expectedState = plan.action === 'turn_off' ? 'off' : 'on';
-            const stateMatches = state.state === expectedState;
-            const brightness = state.attributes.brightness;
-            const brightnessPercent =
-                typeof brightness === 'number'
-                    ? Math.round((Math.max(0, Math.min(255, brightness)) / 255) * 100)
-                    : null;
-            const brightnessMatches =
-                plan.action !== 'set_brightness' ||
-                (brightnessPercent !== null && Math.abs(brightnessPercent - (plan.value || 0)) <= 2);
-            return { accepted: true, verified: stateMatches && brightnessMatches, state };
-        } catch {
-            return {
-                accepted: true,
-                verified: false,
-                verification_error: 'The service was accepted, but the final state could not be read.',
-            };
+        // HA may acknowledge a service call before the device reports its new state.
+        const turningOff = plan.action === 'turn_off' || (plan.action === 'set_brightness' && plan.value === 0);
+        let state: HomeAssistantState | undefined;
+        for (const delay of [0, 150, 300, 500]) {
+            if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+            try {
+                state = await this.getState(plan.entityId);
+            } catch {
+                return {
+                    accepted: true,
+                    verified: false,
+                    verification_error: 'The service was accepted, but the final state could not be read.',
+                };
+            }
+            if (state.state !== (turningOff ? 'off' : 'on')) continue;
+            if (plan.action === 'set_brightness' && !turningOff) {
+                const brightness = state.attributes.brightness;
+                if (typeof brightness !== 'number' || Math.abs(Math.round((brightness * 100) / 255) - plan.value!) > 2)
+                    continue;
+            }
+            return { accepted: true, verified: true, state };
         }
+        return { accepted: true, verified: false, state };
     }
 }
 

@@ -131,6 +131,56 @@ describe('HomeAssistantClient', () => {
         expect(() => client.planControl('light.kitchen', 'set_brightness', 101)).toThrow(/0 to 100/i);
     });
 
+    it.each(['unknown', 'unavailable', ''])('stops before a write for state %s', async (value) => {
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, _init?: RequestInit) =>
+            jsonResponse(state('light.kitchen', value))
+        );
+        const client = new HomeAssistantClient(config(), fetchMock);
+        await expect(client.control('light.kitchen', 'turn_off')).rejects.toMatchObject({ code: 'device_unavailable' });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls[0][1]?.method).not.toBe('POST');
+    });
+
+    it('rejects a response for a different entity before sending a command', async () => {
+        const fetchMock = vi.fn(async () => jsonResponse(state('light.other', 'on')));
+        const client = new HomeAssistantClient(config(), fetchMock);
+        await expect(client.control('light.kitchen', 'turn_off')).rejects.toMatchObject({ code: 'invalid_response' });
+        expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it('only retries reads while the device catches up', async () => {
+        let reads = 0;
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, init?: RequestInit) => {
+            if (init?.method === 'POST') return jsonResponse([]);
+            return jsonResponse(state('light.kitchen', ++reads < 3 ? 'on' : 'off'));
+        });
+        const client = new HomeAssistantClient(config(), fetchMock);
+        await expect(client.control('light.kitchen', 'set_brightness', 0)).resolves.toMatchObject({
+            accepted: true,
+            verified: true,
+        });
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET', 'GET']);
+    });
+
+    it('bounds readback and does not claim that a mismatched brightness was applied', async () => {
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, init?: RequestInit) =>
+            init?.method === 'POST' ? jsonResponse([]) : jsonResponse(state('light.kitchen', 'on', { brightness: 255 }))
+        );
+        const client = new HomeAssistantClient(config(), fetchMock);
+        await expect(client.control('light.kitchen', 'set_brightness', 35)).resolves.toMatchObject({
+            accepted: true,
+            verified: false,
+        });
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual([
+            'GET',
+            'POST',
+            'GET',
+            'GET',
+            'GET',
+            'GET',
+        ]);
+    });
+
     it('performs one mutation, then verifies the resulting state', async () => {
         const fetchMock = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
             const url = String(input);
@@ -150,7 +200,7 @@ describe('HomeAssistantClient', () => {
             verified: true,
             state: { entity_id: 'light.kitchen', state: 'on' },
         });
-        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET']);
     });
 
     it('matches an allowlisted entity by its sanitized friendly name', async () => {
@@ -170,30 +220,35 @@ describe('HomeAssistantClient', () => {
     });
 
     it('keeps known service rejections distinct and never retries the POST', async () => {
-        const fetchMock = vi.fn(async () => jsonResponse({}, 403));
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, init?: RequestInit) =>
+            init?.method === 'POST' ? jsonResponse({}, 403) : jsonResponse(state('switch.coffee', 'on'))
+        );
         const client = new HomeAssistantClient(config(), fetchMock as unknown as typeof fetch);
         await expect(client.control('switch.coffee', 'turn_off')).rejects.toMatchObject({ code: 'http_403' });
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST']);
     });
 
     it.each([409, 429, 500])('treats HTTP %s as an unknown mutation outcome without retrying', async (status) => {
-        const fetchMock = vi.fn(async () => jsonResponse({}, status));
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, init?: RequestInit) =>
+            init?.method === 'POST' ? jsonResponse({}, status) : jsonResponse(state('switch.coffee', 'on'))
+        );
         const client = new HomeAssistantClient(config(), fetchMock as unknown as typeof fetch);
         await expect(client.control('switch.coffee', 'turn_off')).rejects.toMatchObject({
             code: 'unknown_control_outcome',
         });
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST']);
     });
 
     it('treats a network failure as an unknown mutation outcome without retrying', async () => {
-        const fetchMock = vi.fn(async () => {
+        const fetchMock = vi.fn(async (_url: URL | RequestInfo, init?: RequestInit) => {
+            if (init?.method !== 'POST') return jsonResponse(state('light.kitchen', 'off'));
             throw new Error('connection reset');
         });
         const client = new HomeAssistantClient(config(), fetchMock as unknown as typeof fetch);
         await expect(client.control('light.kitchen', 'turn_on')).rejects.toMatchObject({
             code: 'unknown_control_outcome',
         });
-        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST']);
     });
 
     it('keeps the timeout active while reading the response body', async () => {
@@ -216,6 +271,7 @@ describe('HomeAssistantClient', () => {
     it('reports accepted but unverified when the final state read fails', async () => {
         const fetchMock = vi.fn(async (input: URL | RequestInfo) => {
             if (String(input).includes('/api/services/')) return jsonResponse([]);
+            if (fetchMock.mock.calls.length === 1) return jsonResponse(state('light.kitchen', 'on'));
             return jsonResponse({}, 500);
         });
         const client = new HomeAssistantClient(config(), fetchMock as unknown as typeof fetch);
@@ -224,7 +280,7 @@ describe('HomeAssistantClient', () => {
             verified: false,
             verification_error: 'The service was accepted, but the final state could not be read.',
         });
-        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
     });
 
     it('does not hide authentication failure as an unavailable entity', async () => {

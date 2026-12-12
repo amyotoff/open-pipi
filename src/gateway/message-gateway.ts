@@ -488,6 +488,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                     text: content,
                     spaceId: space.id,
                     correlationId: message.correlationId,
+                    ...(message.replyTo ? { requestText: text } : {}),
                     quietOnModelFailure: standaloneThanks && !approval.hasApproval,
                     reaction: approval.hasApproval ? undefined : incomingReaction(message, space.id),
                 });
@@ -532,6 +533,7 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 text: content,
                 spaceId: space.id,
                 correlationId: message.correlationId,
+                ...(message.replyTo ? { requestText: text } : {}),
                 quietOnModelFailure: standaloneThanks && !hasApproval && message.addressedToAssistant === true,
                 reaction: hasApproval ? undefined : incomingReaction(message, space.id),
                 ...(participation.groupMode === 'external' ? { suppressNoSend: true } : {}),

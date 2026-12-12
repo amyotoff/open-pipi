@@ -7,7 +7,7 @@ import { composeConversationContext } from '../core/context-composer';
 import { BRIEF_PIN_HOURS, createBriefPage, shouldCreateDailyBriefPage } from '../core/brief-pages';
 import { logError, logInfo, summarizeError, summarizeText } from '../utils/logging';
 import { addSpanAttributes, addSpanEvent, recordActiveSpanException, withSpan } from '../observability';
-import { classifyMessageRoute } from '../core/local-triage';
+import { classifyMessageRoute, isDeferredDeviceRequest } from '../core/local-triage';
 import type { MessageOptions } from '../channels/_types';
 import { beginForegroundTurn } from '../core/space-turns';
 import {
@@ -70,6 +70,7 @@ type ButlerInput = {
     channelRef: string;
     senderId: string;
     text: string;
+    requestText?: string;
     spaceId?: string;
     taskId?: string;
     suppressNoSend?: boolean;
@@ -106,6 +107,7 @@ export async function handleButlerMessage(
                   channelRef: arg1.channelRef,
                   senderId: arg1.senderId,
                   text: arg1.text,
+                  requestText: arg1.requestText,
                   taskId: arg1.taskId,
                   suppressNoSend: arg1.suppressNoSend,
                   correlationId: arg1.correlationId,
@@ -211,6 +213,9 @@ export async function handleButlerMessage(
                     channelRef: input.channelRef,
                     taskId: input.taskId,
                     turnId: input.correlationId,
+                    ...(isDeferredDeviceRequest(input.requestText ?? input.text)
+                        ? { disabledTools: ['home_assistant_control'] }
+                        : {}),
                     ...(reaction && progress
                         ? {
                               foregroundReaction: {

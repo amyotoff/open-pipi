@@ -237,6 +237,32 @@ describe('core/tool-executor', () => {
         expect(rows[0].error).toContain('boom');
     });
 
+    it('keeps negative receipts and returned errors in the errors-only audit', async () => {
+        const { db, mod } = await loadExecutor();
+        const context = { chatId: 'audit', userId: 'test', spaceId: 'telegram:audit' };
+        await mod.executeToolCall({
+            toolName: 'save',
+            toolArgs: {},
+            context,
+            handlers: { save: async () => '[TOOL_ERROR] Try again.' },
+        });
+        await mod.executeToolCall({
+            toolName: 'apply',
+            toolArgs: {},
+            context,
+            handlers: {
+                apply: async (_args, ctx) => {
+                    ctx?.reportActionReceipt?.({ completed: false, message: 'Unconfirmed' });
+                    return '[TOOL_RESULT] Accepted';
+                },
+            },
+        });
+        expect(db.getDb().prepare('SELECT status, error FROM tool_execution_log ORDER BY id').all()).toEqual([
+            { status: 'error', error: 'tool_reported_failure' },
+            { status: 'error', error: 'action_unconfirmed' },
+        ]);
+    });
+
     it('blocks tools whose capabilities are not allowed in the space', async () => {
         const { db, mod } = await loadExecutor(() => ({
             tool_name: 'browse_web',
