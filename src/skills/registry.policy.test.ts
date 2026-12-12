@@ -425,7 +425,11 @@ describe('skills registry policy filtering', () => {
 
         expect(result.result).toContain('"accepted": true');
         expect(result.result).toContain('"verified": true');
-        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET']);
+        expect(result.receipt?.completed).toBe(true);
+        const reply = continuation.formatApprovedToolContinuationReply([result]);
+        expect(reply).toContain('off');
+        expect(reply).not.toMatch(/TOOL_RESULT|entity_id|attributes|\{/);
         expect(approvals.recordApprovalResponse(context, 'да')).toEqual({ granted: [], denied: [] });
         expect(db.getDb().prepare('SELECT status, error FROM tool_execution_log ORDER BY id').all()).toEqual([
             { status: 'blocked', error: 'approval_required' },

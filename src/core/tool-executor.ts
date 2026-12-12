@@ -22,6 +22,7 @@ import {
 import { resolveAllowedCapabilities, resolveSpacePolicyForContext } from './policy';
 import { RuntimeExecutionContext } from './runtime-context';
 import type { ActionReceipt } from './action-receipt';
+import { reportedToolSuccess } from './tool-result';
 import { AuditMode, normalizeAuditMode, ToolExecutionSpec } from './tool-execution';
 import { runPackToolViaSandboxd } from './sandbox-client';
 import { addSpanAttributes, addSpanEvent, recordToolCallTelemetry, withSpan } from '../observability';
@@ -564,8 +565,10 @@ export async function executeToolCall(args: {
                     result = await handler(normalizedToolArgs, runtimeContext);
                 }
 
+                const failed = receipt ? !receipt.completed : reportedToolSuccess(toolName, result) === false;
                 return finish(logId, {
-                    status: 'success',
+                    status: failed ? 'error' : 'success',
+                    ...(failed ? { error: receipt ? 'action_unconfirmed' : 'tool_reported_failure' } : {}),
                     result,
                     ...(receipt
                         ? { audit: { action_receipt: receipt }, event: { action_completed: receipt.completed } }

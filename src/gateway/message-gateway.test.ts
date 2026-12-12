@@ -337,7 +337,10 @@ describe('gateway: direct chats', () => {
         );
 
         expect(mocks.handleButlerMessage).toHaveBeenCalledWith(
-            expect.objectContaining({ text: expect.stringContaining('[Replying to Sam: "the plan"]') })
+            expect.objectContaining({
+                text: expect.stringContaining('[Replying to Sam: "the plan"]'),
+                requestText: 'agreed',
+            })
         );
     });
 

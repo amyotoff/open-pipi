@@ -32,8 +32,15 @@ async function loadOperatorCommands() {
 }
 
 beforeEach(() => {
+    // Pack snapshots live on disk even with an in-memory database.
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'open-pipi-feature-smoke-'));
+    vi.stubEnv('DATA_DIR', directory);
     db = createTestDb();
     seedResident(db, { tg_id: '111', username: 'alice', display_name: 'Alice', role: 'owner' });
+    return () => {
+        vi.unstubAllEnvs();
+        fs.rmSync(directory, { recursive: true, force: true });
+    };
 });
 
 afterEach(() => {

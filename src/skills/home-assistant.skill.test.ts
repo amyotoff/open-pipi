@@ -73,6 +73,33 @@ describe('home_assistant skill', () => {
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    it.each([
+        ['unavailable', /no command was sent/i, 1],
+        ['on', /outcome is unknown/i, 2],
+        ['off', /could not verify/i, 3],
+    ] as const)('reports an incomplete action safely for an initial %s state', async (state, expected, calls) => {
+        const { default: skill } = await import('./home-assistant.skill');
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValueOnce(Response.json({ entity_id: 'light.kitchen', state, attributes: {} }))
+            .mockResolvedValueOnce(Response.json([], { status: state === 'on' ? 500 : 200 }))
+            .mockResolvedValueOnce(Response.json({}, { status: 500 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const reportActionReceipt = vi.fn();
+        await skill.handlers.home_assistant_control(
+            { entity_id: 'light.kitchen', action: 'turn_on' },
+            { chatId: 'test', userId: 'owner', reportActionReceipt }
+        );
+        expect(reportActionReceipt).toHaveBeenCalledWith(
+            expect.objectContaining({
+                completed: false,
+                retryBlocked: true,
+                message: expect.stringMatching(expected),
+            })
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(calls);
+    });
+
     it('fails closed on dangerous domains even if the model supplies one', async () => {
         process.env.HOME_ASSISTANT_CONTROL_ENTITIES = 'lock.front_door';
         const fetchMock = vi.fn();

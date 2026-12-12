@@ -132,7 +132,9 @@ export async function startTelegramBot(): Promise<void> {
         }) as typeof telegram.callApi;
 
         const polling = bot.launch();
-        void polling.catch(() => {
+        void polling.catch((error) => {
+            const code = error?.response?.error_code;
+            console.error('[BOT] Telegram polling stopped', Number.isInteger(code) ? code : 'unknown');
             launched = false;
             telegram.callApi = originalCallApi as typeof telegram.callApi;
             if (!ready) rejectReady?.(new Error('Telegram polling could not be started.'));

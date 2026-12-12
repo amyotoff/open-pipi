@@ -102,6 +102,10 @@ const skill: SkillManifest = {
             approval_action_fields: ['entity_id', 'action', 'value'],
             approval_single_use: true,
             approval_resume: true,
+            action_receipt: {
+                retryTarget: (args) =>
+                    typeof args.entity_id === 'string' ? args.entity_id.trim().toLowerCase() : undefined,
+            },
         },
     },
     tools: [
@@ -210,11 +214,24 @@ const skill: SkillManifest = {
             }
         },
 
-        async home_assistant_control(raw: unknown) {
+        async home_assistant_control(raw: unknown, context) {
             try {
                 const args = canonicalControlArgs(raw);
                 const client = createHomeAssistantClient();
                 const result = await client.control(args.entity_id, args.action, args.value);
+                const level = result.state?.attributes.brightness;
+                const detail =
+                    args.action === 'set_brightness' && result.state?.state === 'on' && typeof level === 'number'
+                        ? ' at ' + Math.round((level * 100) / 255) + '% brightness'
+                        : '';
+                context?.reportActionReceipt?.({
+                    completed: result.verified,
+                    retryBlocked: !result.verified,
+                    message: result.verified
+                        ? 'Home Assistant reports the device is ' + result.state?.state + detail + '.'
+                        : 'Home Assistant accepted the command. I could not verify the new state, so I did not repeat it.',
+                    evidence: { accepted: result.accepted, verified: result.verified },
+                });
                 return toolResult({
                     operation: 'control',
                     entity_id: args.entity_id,
@@ -223,6 +240,13 @@ const skill: SkillManifest = {
                     ...result,
                 });
             } catch (error) {
+                if (
+                    error instanceof HomeAssistantError &&
+                    (error.code === 'unknown_control_outcome' || error.code === 'device_unavailable')
+                ) {
+                    context?.reportActionReceipt?.({ completed: false, retryBlocked: true, message: error.message });
+                    return '[TOOL_ERROR] ' + error.message;
+                }
                 throw safeHomeAssistantError(error);
             }
         },

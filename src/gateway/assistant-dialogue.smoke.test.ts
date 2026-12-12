@@ -127,6 +127,39 @@ afterEach(() => {
 });
 
 describe('Telegram assistant dialogue replay', () => {
+    it.each([true, false])('limits immediate device control before delegation (deferred: %s)', async (deferred) => {
+        const network = vi.fn();
+        vi.stubGlobal('fetch', network);
+        const text = deferred ? 'Turn off the desk light in five minutes' : 'Turn off the desk light now';
+        model.mockResolvedValueOnce(
+            response('', [
+                {
+                    id: 'delegate',
+                    name: 'family_delegate',
+                    args: { member_id: 'home_operator', goal: 'Check the desk light' },
+                },
+            ])
+        );
+        model.mockResolvedValueOnce(
+            response(
+                JSON.stringify({
+                    status: 'completed',
+                    summary: 'Checked options',
+                    facts: {},
+                    blockers: [],
+                    next_step: 'Wait',
+                    confidence: 1,
+                })
+            )
+        );
+        model.mockResolvedValueOnce(response('Checked options.'));
+        await say(101, text);
+        const tools = model.mock.calls[1][0].tools?.map(({ name }) => name);
+        expect(tools).toContain('home_assistant_get_state');
+        expect(tools?.includes('home_assistant_control')).toBe(!deferred);
+        expect(network).not.toHaveBeenCalled();
+    });
+
     it.each([1, 2, 12])('replays a quiet day with %i scheduled reviews', async (slots) => {
         const tasks = await import('../core/tasks');
         db.ensureTelegramSpace('101', 'private', 'Test');

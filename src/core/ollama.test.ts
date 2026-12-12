@@ -45,8 +45,11 @@ async function loadOllama(options?: {
     vi.doMock('./llm', () => ({ processWithLLM }));
     global.fetch = fetchMock as any;
 
+    const guard = vi.fn();
+    const stopped = vi.fn(() => false);
+    vi.doMock('./healthcheck', () => ({ guardLLMCall: guard, isKillSwitchActive: stopped }));
     const mod = await import('./ollama');
-    return { ...mod, logTokenUsage, processWithLLM, fetchMock };
+    return { ...mod, guard, stopped, logTokenUsage, processWithLLM, fetchMock };
 }
 
 afterEach(() => {
@@ -58,6 +61,23 @@ describe('core/ollama', () => {
     it('runs local classification without a Gemini fallback', async () => {
         const mod = await loadOllama({ available: true, generateOk: true });
         await expect(mod.classifyWithOllama('Return SIMPLE')).resolves.toBe('Ollama says hello');
+        expect(mod.processWithLLM).not.toHaveBeenCalled();
+    });
+
+    it('respects the model guard before sending a classification or a simple reply', async () => {
+        const mod = await loadOllama();
+        mod.guard.mockReturnValue('blocked');
+        await expect(mod.classifyWithOllama('classify')).resolves.toBeNull();
+        await expect(mod.processWithOllama('reply')).resolves.toMatchObject({ modelUnavailable: true });
+        expect(mod.fetchMock).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/tags$/), expect.anything());
+        expect(mod.processWithLLM).not.toHaveBeenCalled();
+    });
+
+    it('does not even probe the local server when the kill switch is active', async () => {
+        const mod = await loadOllama();
+        mod.stopped.mockReturnValue(true);
+        await expect(mod.processWithOllama('reply')).resolves.toMatchObject({ modelUnavailable: true });
+        expect(mod.fetchMock).not.toHaveBeenCalled();
         expect(mod.processWithLLM).not.toHaveBeenCalled();
     });
 
@@ -90,6 +110,7 @@ describe('core/ollama', () => {
         const mod = await loadOllama({ available: false });
         const result = await mod.processWithOllama('Hello', 'System prompt');
 
+        expect(mod.guard).not.toHaveBeenCalled();
         expect(result).toEqual({ text: 'Gemini fallback text', fromOllama: false });
         expect(mod.processWithLLM).toHaveBeenCalledWith(
             [

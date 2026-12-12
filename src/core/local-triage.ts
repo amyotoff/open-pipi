@@ -13,7 +13,19 @@ const OBVIOUS_SIMPLE_PATTERNS = [
 ];
 
 const DEFINITELY_COMPLEX_PATTERN =
-    /(https?:\/\/|найди|поищи|исследуй|research|search|сравни|compare|проанализ|analy[sz]e|создай|create|запиши|remember|запомни|напомни|remind|schedule|удали|delete|отправь|send|позвони|call|забронируй|book|купи|buy|обнови|update|файл|document|документ|таблиц|spreadsheet|почт|email|crm|calendar|календар|home\s*assistant|умн(?:ый|ого|ом)\s+дом|включи|выключи|зажги|погаси|яркост|ламп|turn\s+(?:on|off)|brightness)/i;
+    /(https?:\/\/|найди|поищи|исследуй|research|search|сравни|compare|проанализ|analy[sz]e|создай|create|запиши|remember|запомни|напомни|remind|schedule|удали|delete|отправь|send|позвони|call|забронируй|book|купи|buy|обнови|update|файл|document|документ|таблиц|spreadsheet|почт|email|crm|calendar|календар|home\s*assistant|умн(?:ый|ого|ом)\s+дом)/i;
+
+// Common conditions and delays must not turn into an immediate control request.
+// Keep reads and planning available. An immediate action still needs explicit approval.
+const POWER = /включи|выключи|зажги|(?:по)?гаси|\bturn\s+(?:it\s+)?(?:on|off)\b/i;
+const DEVICE =
+    /\b(?:lights?|lamps?|switch(?:es)?|brightness)\b|(?:^|[^\p{L}])(?:свет(?:а|ом)?|ламп\p{L}*|выключател\p{L}*|яркост\p{L}*)(?!\p{L})/iu;
+const LATER =
+    /\b(?:(?:when|if|after|until|tomorrow|tonight|later)\b|at\s+\d|in\s+(?:\d+|an?|one|two|five|ten)\s*(?:sec|min|hour|day))|(?:^|[^\p{L}])(?:когда|если|после|пока|через|завтра|вечером|позже|как\s+(?:будет|станет)|в\s+\d{1,2}(?::\d{2})?(?!\d|\s*%))(?!\p{L})/iu;
+
+export function isDeferredDeviceRequest(text: string): boolean {
+    return (POWER.test(text) || DEVICE.test(text)) && LATER.test(text);
+}
 
 export function isObviouslySimpleMessage(text: string): boolean {
     const normalized = text.toLowerCase().trim();
@@ -21,8 +33,9 @@ export function isObviouslySimpleMessage(text: string): boolean {
 }
 
 export async function classifyMessageRoute(text: string): Promise<{ route: MessageRoute; source: string }> {
+    if (DEFINITELY_COMPLEX_PATTERN.test(text) || POWER.test(text) || DEVICE.test(text))
+        return { route: 'complex', source: 'rule_complex' };
     if (isObviouslySimpleMessage(text)) return { route: 'simple', source: 'rule_simple' };
-    if (DEFINITELY_COMPLEX_PATTERN.test(text)) return { route: 'complex', source: 'rule_complex' };
     if (!PIPI_LOCAL_ROUTING_ENABLED) return { route: 'complex', source: 'disabled' };
 
     const answer = await classifyWithOllama(
@@ -33,7 +46,7 @@ export async function classifyMessageRoute(text: string): Promise<{ route: Messa
             `<message>${text.slice(0, 1200)}</message>`,
         ].join('\n')
     );
-    return /^simple\b/i.test(answer || '')
+    return /^simple$/i.test(answer || '')
         ? { route: 'simple', source: 'ollama' }
         : { route: 'complex', source: answer ? 'ollama' : 'safe_fallback' };
 }
@@ -48,5 +61,5 @@ export async function shouldJoinGroupConversation(text: string): Promise<boolean
             `<latest_message>${text.slice(0, 1200)}</latest_message>`,
         ].join('\n')
     );
-    return /^yes\b/i.test(answer || '');
+    return /^yes$/i.test(answer || '');
 }

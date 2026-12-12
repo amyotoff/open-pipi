@@ -124,6 +124,11 @@ async function bootstrap() {
 
     db.initDatabase();
     console.log('Database initialized.');
+    const delay = db.restartDelayMs();
+    if (delay > 0) {
+        console.warn('[BOOT] Frequent restarts. Waiting before starting transports (ms)', delay);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+    }
 
     const setupOwnerIds = [
         ...config.OWNER_TG_IDS,
@@ -219,10 +224,7 @@ async function bootstrap() {
     } catch (error) {
         console.error('[BOOT] Failed to refresh healthy restore point:', error);
     }
-    const { notifyPrimaryHousehold } = runtime;
-    const startupMsg = 'Open PiPi is on air';
-    console.log(startupMsg);
-    await notifyPrimaryHousehold(startupMsg);
+    console.log('[BOOT] Open PiPi is ready.');
 }
 
 process.once('SIGINT', () => {

@@ -23,6 +23,7 @@ import { RuntimeExecutionContext } from './runtime-context';
 import { LLM_KEY_ENV } from './llm-config';
 import { CORE_TOOLBOX_TOOL_DECLARATIONS, handleCoreToolboxTool, isCorePrimitiveBackingTool } from './coretoolbox';
 import { executeToolCall } from './tool-executor';
+import { reportedToolSuccess } from './tool-result';
 import { collectHeartbeatSettings, heartbeatMemoryError, type HeartbeatSettingValues } from './heartbeat-memory';
 import { formatActionReceipt, type ActionReceipt } from './action-receipt';
 import { isNoSendSentinel } from './assistant-reply';
@@ -229,7 +230,10 @@ function inferMutationKinds(toolName: string, toolArgs?: any): Set<string> {
     return kinds;
 }
 
-function isSuccessfulMutationResult(toolName: string, result: string): boolean {
+function isSuccessfulToolResult(toolName: string, result: string): boolean {
+    const reported = reportedToolSuccess(toolName, result);
+    if (reported !== undefined) return reported;
+
     if (toolName === 'grounding_add_override') {
         // This handler returns the active record after the database upsert.
         // Its user-authored content can legitimately contain words such as "disabled".
@@ -1017,7 +1021,7 @@ export async function processWithLLM(
                         const mutationKinds = inferMutationKinds(call.name, call.args);
                         const toolSucceeded = receipt
                             ? receipt.completed
-                            : !receiptPolicy && !reminder && isSuccessfulMutationResult(call.name, result);
+                            : !receiptPolicy && !reminder && isSuccessfulToolResult(call.name, result);
                         if (mutationKinds.size > 0 && toolSucceeded) {
                             successfulMutatingTools.add(call.name);
                             for (const kind of mutationKinds) {

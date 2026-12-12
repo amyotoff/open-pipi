@@ -90,7 +90,8 @@ async function loadButler(options: { task?: any; briefUrl?: string | null } = {}
     }));
     vi.doMock('../core/llm', () => ({ processWithLLM, processWithVision }));
     vi.doMock('../core/ollama', () => ({ processWithOllama }));
-    vi.doMock('../core/local-triage', () => ({
+    vi.doMock('../core/local-triage', async (load) => ({
+        ...(await load<typeof import('../core/local-triage')>()),
         classifyMessageRoute: vi.fn(async (value: string) => ({
             route: value === 'Спасибо' ? 'simple' : 'complex',
             source: value === 'Спасибо' ? 'rule_simple' : 'rule_complex',
@@ -229,6 +230,26 @@ describe('agents/butler', () => {
         expect(mod.mocks.sendMessageToChat).toHaveBeenCalledWith(
             'chat-1',
             'Google Docs доступен, структура документа прочитана.'
+        );
+    });
+
+    it('blocks immediate control for a future request but ignores timing in a quoted message', async () => {
+        const mod = await loadButler();
+        const base = { channelRef: 'chat-1', senderId: '111' };
+        const later = 'Turn the lamp on tomorrow';
+        await mod.handleButlerMessage({ ...base, text: later });
+        expect(mod.mocks.processWithLLM).toHaveBeenLastCalledWith(
+            expect.any(Array),
+            expect.objectContaining({ disabledTools: ['home_assistant_control'] })
+        );
+        await mod.handleButlerMessage({
+            ...base,
+            text: '[Replying to test: "' + later + '"]\nTurn it on now',
+            requestText: 'Turn it on now',
+        });
+        expect(mod.mocks.processWithLLM).toHaveBeenLastCalledWith(
+            expect.any(Array),
+            expect.not.objectContaining({ disabledTools: expect.anything() })
         );
     });
 
