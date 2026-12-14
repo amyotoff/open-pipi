@@ -315,7 +315,15 @@ export async function handleButlerMessage(
                     prepared.text,
                     messageOptions({
                         ...(input.correlationId ? { correlationId: input.correlationId } : {}),
-                        ...(input.household?.threadId ? { threadId: input.household.threadId } : {}),
+                        ...(input.household
+                            ? {
+                                  replyOrigin: {
+                                      transport: input.channel,
+                                      endpointId: input.channelRef,
+                                      threadId: input.household.threadId,
+                                  },
+                              }
+                            : {}),
                         ...(input.scheduledInitiative ? { idempotencyKey: input.scheduledInitiative.deliveryKey } : {}),
                         ...(prepared.pin
                             ? { pin: true, unpinAfterHours: BRIEF_PIN_HOURS, pinDisableNotification: true }

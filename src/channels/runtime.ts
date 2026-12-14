@@ -108,7 +108,7 @@ function enqueueOutgoing(input: {
     const pieces = getTransport(input.channel)?.splitForDelivery?.(message) ?? [message];
     if (pieces.length === 0) return { success: true };
 
-    let firstId = '';
+    let receiptId = '';
     for (const [index, piece] of pieces.entries()) {
         const entry = enqueueDelivery({
             transport: input.channel,
@@ -118,10 +118,11 @@ function enqueueOutgoing(input: {
             correlationId: (input.opts as MessageOptions | undefined)?.correlationId ?? null,
             ...(input.idempotencyKey ? { idempotencyKey: `${input.idempotencyKey}#${index}` } : {}),
         });
-        if (index === 0) firstId = entry.id;
+        // A trailing question is visible only after the final piece is sent.
+        if (index === 0 || (input.opts as MessageOptions | undefined)?.replyOrigin) receiptId = entry.id;
     }
 
-    return { success: true, messageId: `outbox:${firstId}` };
+    return { success: true, messageId: `outbox:${receiptId}` };
 }
 
 export async function sendChannelMessage(
@@ -254,8 +255,11 @@ async function fanOutToSpace(input: {
           ];
 
     const enqueueAll = (): SendResult => {
-        let firstResult: SendResult | undefined;
+        let receipt: SendResult | undefined;
+        const origin = (input.opts as MessageOptions | undefined)?.replyOrigin;
         for (const destination of destinations) {
+            const local =
+                origin && destination.channel === origin.transport && destination.channelRef === origin.endpointId;
             const result = enqueueOutgoing({
                 channel: destination.channel,
                 channelRef: destination.channelRef,
@@ -263,12 +267,12 @@ async function fanOutToSpace(input: {
                 attachment: input.attachment,
                 spaceId: space.id,
                 endpointType: destination.endpointType,
-                opts: input.opts,
+                opts: origin ? { ...input.opts, threadId: local ? origin.threadId : undefined } : input.opts,
                 idempotencyKey: baseKey ? `${baseKey}${destination.keySuffix}` : undefined,
             });
-            if (!firstResult?.messageId) firstResult = result;
+            if (origin ? local : !receipt?.messageId) receipt = result;
         }
-        return firstResult ?? { success: true };
+        return receipt ?? (origin ? { success: false, error: 'Reply endpoint unavailable' } : { success: true });
     };
     // A restart may find any of the initiative's deliveries and recover its
     // receipt. Commit every destination and piece together before doing so.

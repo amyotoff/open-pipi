@@ -280,6 +280,19 @@ describe('channels/telegram', () => {
         consoleSpy.mockRestore();
     });
 
+    it('keeps the original topic when Telegram rejects HTML', async () => {
+        const telegram = await import('./telegram');
+        const sendMessage = telegram.bot.telegram.sendMessage as ReturnType<typeof vi.fn>;
+        sendMessage.mockRejectedValueOnce(new Error('bad HTML'));
+        const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        try {
+            await telegram.sendMessageToChat('chat-1', '**Hello**', { threadId: '17' });
+            expect(sendMessage).toHaveBeenNthCalledWith(2, 'chat-1', 'Hello', { message_thread_id: 17 });
+        } finally {
+            spy.mockRestore();
+        }
+    });
+
     it('pins a sent Telegram message when requested', async () => {
         const telegram = await import('./telegram');
 
