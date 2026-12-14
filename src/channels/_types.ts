@@ -10,6 +10,8 @@ export type ChannelType = 'whatsapp' | 'discord' | 'gmail';
 export interface MessageOptions {
     subject?: string; // email subject
     threadId?: string; // for threading replies
+    /** During fan-out, scope the topic and the returned delivery receipt to this endpoint. */
+    replyOrigin?: { transport: string; endpointId: string; threadId?: string };
     references?: string[]; // email references chain
     requestId?: number; // concierge service_request.id for audit logging
     pin?: boolean; // Telegram-only: pin the sent message

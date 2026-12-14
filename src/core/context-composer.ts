@@ -440,6 +440,7 @@ export interface ComposeConversationInput {
     channelRef?: string;
     messageLimit?: number;
     scheduledPrompt?: string;
+    householdTurn?: { messageId: string; question?: string };
 }
 
 export function composeConversationContext(input: ComposeConversationInput): ConversationContext {
@@ -708,6 +709,12 @@ Linked artifacts: ${formatLinkList(activeProject.linked_artifacts)}`);
     const llmMessages: LLMMessage[] = [{ role: 'system', content: finalSystemPrompt }];
 
     // Build history messages from recent DB rows
+    // Telegram timestamps have second precision. The previous answer may sort
+    // after the current turn even when delivery has already been confirmed.
+    if (input.householdTurn) {
+        const index = recentMessages.findIndex((m) => m.id === input.householdTurn?.messageId && !m.is_bot);
+        if (index >= 0) recentMessages.push(...recentMessages.splice(index, 1));
+    }
     const historyMessages: LLMMessage[] = [];
     for (const msg of recentMessages) {
         if (msg.is_bot) {
@@ -717,7 +724,9 @@ Linked artifacts: ${formatLinkList(activeProject.linked_artifacts)}`);
             const senderName = senderId
                 ? residentMap[senderId] || (senderId === 'system_cron' ? '[SYSTEM]' : `User ${senderId}`)
                 : 'Unknown';
-            historyMessages.push({ role: 'user', content: `[${senderName}]: ${msg.content}` });
+            const question = input.householdTurn?.messageId === msg.id ? input.householdTurn?.question : undefined;
+            const prefix = question ? '[Replying to assistant: ' + JSON.stringify(question) + ']\n' : '';
+            historyMessages.push({ role: 'user', content: '[' + senderName + ']: ' + prefix + msg.content });
         }
     }
 

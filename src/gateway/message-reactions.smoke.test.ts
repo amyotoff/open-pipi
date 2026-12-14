@@ -7,7 +7,7 @@ import type { LLMRequest, LLMResponse, LLMToolCall } from '../core/llm-types';
 const model = vi.hoisted(() => vi.fn<(request: LLMRequest) => Promise<LLMResponse>>());
 const localModel = vi.hoisted(() => vi.fn());
 const openPage = vi.hoisted(() => vi.fn());
-const telegram = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<true>>());
+const telegram = vi.hoisted(() => vi.fn<(...args: unknown[]) => Promise<true | { message_id: number }>>());
 vi.mock('../core/llm-gateway', () => ({ generateLLM: model }));
 vi.mock('../core/ollama', () => ({ processWithOllama: localModel }));
 vi.mock('../utils/browser', async (load) => ({
@@ -158,6 +158,58 @@ describe('Telegram model outages', () => {
             );
         }
     );
+});
+
+describe('Telegram household follow-ups', () => {
+    it('tracks the last part in the originating topic when mirroring the answer', async () => {
+        const { sendSpaceMessage } = await import('../channels/runtime');
+        const space = db.ensureTelegramSpace('-1000099', 'supergroup');
+        db.ensureTransportBinding({
+            transport: 'telegram',
+            endpointId: '-1000100',
+            endpointType: 'group',
+            spaceId: space.id,
+        });
+        const receipt = await sendSpaceMessage(space.id, 'word '.repeat(1300) + 'Which day?', {
+            replyOrigin: { transport: 'telegram', endpointId: '-1000100', threadId: '123' },
+        });
+        const rows = db
+            .getDb()
+            .prepare('SELECT id,endpoint_id,thread_id,payload_json FROM outbox ORDER BY rowid')
+            .all() as Array<{ id: string; endpoint_id: string; thread_id: string | null; payload_json: string }>;
+        const local = rows.filter((r) => r.endpoint_id === '-1000100');
+        expect(local.length).toBeGreaterThan(1);
+        expect(local.every((r) => r.thread_id === '123')).toBe(true);
+        expect(rows.filter((r) => r.endpoint_id === '-1000099').map((r) => r.thread_id)).toEqual(local.map(() => null));
+        expect(receipt.messageId).toBe('outbox:' + local.at(-1)?.id);
+        expect(local.at(-1)?.payload_json).toContain('Which day?');
+    });
+
+    it('uses the delivered question once in its topic and deduplicates replay', async () => {
+        const { processNextDelivery } = await import('./delivery-worker');
+        const chat = -1000099,
+            thread = 324;
+        model.mockResolvedValueOnce(response('Which day?')).mockResolvedValueOnce(response('I will check Saturday.'));
+        await route(incoming('@pipi_bot, help plan a trip?', { chat, thread }));
+        const row = db.getDb().prepare('SELECT id, thread_id FROM outbox').get() as { id: string; thread_id: string };
+        expect(row.thread_id).toBe('324');
+        telegram.mockResolvedValueOnce({ message_id: 123 });
+        expect(await processNextDelivery()).toBe(true);
+        expect(telegram).toHaveBeenCalledWith(
+            'sendMessage',
+            expect.objectContaining({ message_thread_id: thread, text: 'Which day?' })
+        );
+        const answer = incoming('Saturday', { chat, thread, id: 18 });
+        // The next Telegram update can be stamped earlier than the previous bot write.
+        answer.timestamp = new Date(Date.now() - 500).toISOString();
+        await route(answer);
+        await route(answer);
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(model.mock.calls[1][0].messages.at(-1)?.content).toContain(
+            '[Replying to assistant: "Which day?"]\nSaturday'
+        );
+        expect(queuedText()).toEqual(['Which day?', 'I will check Saturday.']);
+    });
 });
 
 describe('Telegram native message reactions', () => {

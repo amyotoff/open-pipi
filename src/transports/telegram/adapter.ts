@@ -119,6 +119,7 @@ export class TelegramTransportAdapter implements TransportAdapter {
                   pinDisableNotification: message.delivery?.silent,
               })
             : await sendMessageToChat(destination.endpointId, message.content.text || '', {
+                  ...(destination.threadId ? { threadId: destination.threadId } : {}),
                   pin: message.delivery?.pin,
                   unpinAfterHours: message.delivery?.unpinAfterHours,
                   pinDisableNotification: message.delivery?.silent,

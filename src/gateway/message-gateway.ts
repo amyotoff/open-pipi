@@ -19,7 +19,7 @@ import {
     type Space,
 } from '../db';
 import { isOwner } from '../config';
-import { buildChannelPersonId, sendChannelMessageNow } from '../channels/runtime';
+import { buildChannelPersonId, sendChannelMessage, sendChannelMessageNow } from '../channels/runtime';
 import { listPendingApprovalDetails, recordApprovalResponse } from '../utils/approvals';
 import { executeApprovedToolContinuations, formatApprovedToolContinuationReply } from '../core/approval-continuation';
 import { logInfo, logWarn, summarizeText } from '../utils/logging';
@@ -30,7 +30,16 @@ import { handleButlerMessage, handleButlerPhoto } from '../agents/butler';
 import { beginForegroundTurn } from '../core/space-turns';
 import { resolveTransportBinding } from './binding-resolver';
 import { resolveParticipant } from './participant-resolver';
-import { evaluateParticipation, shouldHandlePrimaryGroupMessage } from './participation';
+import { getOutboxEntry, readOutboxPayload } from './outbox';
+import {
+    evaluateParticipation,
+    shouldHandlePrimaryGroupMessage,
+    hasPrimaryGroupTrigger,
+    hasGroupRequest,
+    isDialogueFollowup,
+    recentDialogue,
+    rememberDialogue,
+} from './participation';
 import { getTransport } from '../transports/registry';
 import { markDialogueAccepted } from '../setup/dialogue-evidence';
 import { transcribeVoice } from '../core/voice-transcription';
@@ -497,18 +506,44 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
 
             if (!participation.isPrimaryGroup) return;
 
-            const shouldHandle = await shouldHandlePrimaryGroupMessage(
-                {
-                    endpointId: message.endpoint.id,
-                    text,
-                    addressedToAssistant: message.addressedToAssistant,
-                },
-                {
-                    allowPassiveTurns: participation.groupMode !== 'external',
-                    allowRequestTriggers:
-                        participation.groupMode !== 'external' || participation.externalGroupMode === 'auto',
-                }
-            );
+            // A follow-up changes participation only. Approval still requires an explicit address.
+            const household =
+                participation.groupMode === 'household' && message.transport === 'telegram' && !message.sender.isBot;
+            const key = JSON.stringify([space.id, message.endpoint.id, message.threadId, participant.participantId]);
+            const otherPerson = !message.addressedToAssistant && (message.replyTo || /(?<![\p{L}\d_])@\w+/u.test(text));
+            const previous =
+                household && !otherPerson && !message.addressedToAssistant && !standaloneThanks
+                    ? recentDialogue(key)
+                    : undefined;
+            const entry = previous && getOutboxEntry(previous.outboxId);
+            const delivered =
+                entry?.status === 'sent' &&
+                entry.endpoint_id === message.endpoint.id &&
+                entry.transport === message.transport &&
+                entry.space_id === space.id &&
+                (entry.thread_id ?? undefined) === message.threadId &&
+                entry.sent_at &&
+                Date.parse(entry.sent_at) <= Date.parse(message.timestamp) + 999;
+            const question =
+                delivered && previous?.question && text.trim() && text.length <= 500
+                    ? readOutboxPayload(entry).content.text?.trim().split('\n').at(-1)?.slice(-500)
+                    : undefined;
+            if (previous && question) previous.question = false;
+            const followup = !!question || (!!delivered && isDialogueFollowup(text));
+            const shouldHandle =
+                followup ||
+                (await shouldHandlePrimaryGroupMessage(
+                    {
+                        endpointId: message.endpoint.id,
+                        text,
+                        addressedToAssistant: message.addressedToAssistant,
+                    },
+                    {
+                        allowPassiveTurns: participation.groupMode !== 'external',
+                        allowRequestTriggers:
+                            participation.groupMode !== 'external' || participation.externalGroupMode === 'auto',
+                    }
+                ));
             addSpanAttributes({ 'app.primary_group_handled': shouldHandle });
             if (!shouldHandle) return;
 
@@ -526,7 +561,18 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 hasApproval = approval.hasApproval;
             }
 
-            await handleButlerMessage({
+            const required =
+                household &&
+                !otherPerson &&
+                !standaloneThanks &&
+                (followup || message.addressedToAssistant || hasPrimaryGroupTrigger(text)) &&
+                (!!question || !/^(?:ok|okay|понял[аи]?|ладно|хорошо|ок)[.!\s]*$/iu.test(text.trim()));
+            const reaction = hasApproval ? undefined : incomingReaction(message, space.id);
+            if (required && reaction && (followup || hasGroupRequest(text))) reaction.requiresText = true;
+            const outcome = await handleButlerMessage({
+                ...(required
+                    ? { household: { messageId: message.id, threadId: message.threadId, followup, question } }
+                    : {}),
                 channel: message.transport,
                 channelRef: message.endpoint.id,
                 senderId: participant.participantId,
@@ -535,9 +581,30 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                 correlationId: message.correlationId,
                 ...(message.replyTo ? { requestText: text } : {}),
                 quietOnModelFailure: standaloneThanks && !hasApproval && message.addressedToAssistant === true,
-                reaction: hasApproval ? undefined : incomingReaction(message, space.id),
+                reaction,
                 ...(participation.groupMode === 'external' ? { suppressNoSend: true } : {}),
             });
+            if (!required || !outcome || (outcome.status === 'no_send' && outcome.acknowledged)) return;
+            if (outcome.status === 'queued') {
+                if (outcome.outboxId) rememberDialogue(key, outcome.outboxId, !!outcome.question);
+                return;
+            }
+            if (
+                outcome.status === 'suppressed' &&
+                !['empty-response', 'unsolicited_tail_or_topic', 'generation-error'].includes(outcome.reason)
+            )
+                return;
+            // Do not retry the action or repeat a possibly delivered answer.
+            const notice = /\p{Script=Cyrillic}/u.test(text)
+                ? 'Не удалось подготовить ответ. Если просили что-то изменить, сначала проверьте результат.'
+                : 'I could not prepare an answer. If you requested a change, check the result before retrying.';
+            if (options?.respond) return options.respond(notice);
+            const result = await sendChannelMessage(message.transport, message.endpoint.id, notice, {
+                threadId: message.threadId,
+                correlationId: message.correlationId,
+                idempotencyKey: 'household-answer:' + space.id + ':' + message.id,
+            });
+            logEvent('household_answer_fallback', { spaceId: space.id, messageId: message.id, queued: result.success });
         }
     ).finally(() => finishTurn?.());
 }

@@ -63,7 +63,10 @@ function addDailyBriefLink(input: { taskId?: string; spaceId: string; responseTe
     };
 }
 
-export type ButlerOutcome = { status: 'queued' | 'no_send' } | { status: 'suppressed' | 'failed'; reason: string };
+export type ButlerOutcome =
+    | { status: 'queued'; outboxId?: string; question?: boolean }
+    | { status: 'no_send'; acknowledged?: boolean }
+    | { status: 'suppressed' | 'failed'; reason: string };
 
 type ButlerInput = {
     channel?: string;
@@ -71,6 +74,7 @@ type ButlerInput = {
     senderId: string;
     text: string;
     requestText?: string;
+    household?: { messageId: string; threadId?: string; followup?: boolean; question?: string };
     spaceId?: string;
     taskId?: string;
     suppressNoSend?: boolean;
@@ -108,6 +112,7 @@ export async function handleButlerMessage(
                   senderId: arg1.senderId,
                   text: arg1.text,
                   requestText: arg1.requestText,
+                  household: arg1.household,
                   taskId: arg1.taskId,
                   suppressNoSend: arg1.suppressNoSend,
                   correlationId: arg1.correlationId,
@@ -132,6 +137,7 @@ export async function handleButlerMessage(
                   spaceId: buildTelegramSpaceId(chatId!),
               };
 
+    let deliveryStarted = false;
     const finishTurn = input.scheduledInitiative ? undefined : beginForegroundTurn(input.spaceId);
     return withSpan(
         'assistant.butler.message',
@@ -148,9 +154,11 @@ export async function handleButlerMessage(
         async (): Promise<ButlerOutcome> => {
             const routing = input.scheduledInitiative
                 ? { route: 'complex', source: 'scheduled_initiative' }
-                : readMessageReactionPreference(input.text)
-                  ? { route: 'complex', source: 'reaction_preference' }
-                  : await classifyMessageRoute(input.text);
+                : input.household?.followup
+                  ? { route: 'complex', source: 'household_followup' }
+                  : readMessageReactionPreference(input.text)
+                    ? { route: 'complex', source: 'reaction_preference' }
+                    : await classifyMessageRoute(input.text);
             const simple = routing.route === 'simple';
             const spaceId = input.spaceId;
             addSpanAttributes({ 'app.butler.simple': simple });
@@ -200,6 +208,7 @@ export async function handleButlerMessage(
                     senderId: input.senderId,
                     channelRef: input.channelRef,
                     scheduledPrompt: input.scheduledInitiative ? input.text : undefined,
+                    householdTurn: input.household,
                 });
                 const progress = reaction && new AbortController();
                 if (reaction && llmMessages[0]?.role === 'system') {
@@ -248,9 +257,16 @@ export async function handleButlerMessage(
                 return { status: 'no_send' };
             }
 
+            if (
+                input.household &&
+                (isNoSendSentinel(responseText) ||
+                    /^[\p{Extended_Pictographic}\p{Emoji_Modifier}\s\uFE0F\u200D]+$/u.test(responseText))
+            )
+                return { status: 'no_send' };
             const acknowledgment = reaction && !reaction.requiresText && readAcknowledgmentReaction(responseText);
             if (acknowledgment && !isNoSendSentinel(acknowledgment.fallback)) {
-                if (await reaction.send(acknowledgment.emoji)) return { status: 'no_send' };
+                if (await reaction.send(acknowledgment.emoji))
+                    return { status: 'no_send', ...(input.household ? { acknowledged: true } : {}) };
                 responseText = acknowledgment.fallback;
             }
             if (!input.scheduledInitiative) responseText = stripReactionDirectives(responseText);
@@ -293,11 +309,21 @@ export async function handleButlerMessage(
                 });
                 // Addressed to the space, so an answer reaches every surface the
                 // conversation is open on rather than only the one it came from.
+                deliveryStarted = true;
                 const sendResult = await sendSpaceMessage(
                     spaceId,
                     prepared.text,
                     messageOptions({
                         ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+                        ...(input.household
+                            ? {
+                                  replyOrigin: {
+                                      transport: input.channel,
+                                      endpointId: input.channelRef,
+                                      threadId: input.household.threadId,
+                                  },
+                              }
+                            : {}),
                         ...(input.scheduledInitiative ? { idempotencyKey: input.scheduledInitiative.deliveryKey } : {}),
                         ...(prepared.pin
                             ? { pin: true, unpinAfterHours: BRIEF_PIN_HOURS, pinDisableNotification: true }
@@ -342,13 +368,26 @@ export async function handleButlerMessage(
                     timestamp: new Date().toISOString(),
                     is_bot: 1,
                 });
+                if (input.household && sendResult.success && sendResult.messageId?.startsWith('outbox:')) {
+                    return {
+                        status: 'queued',
+                        outboxId: sendResult.messageId.slice(7),
+                        question: /[?？]\s*$/u.test(prepared.text),
+                    };
+                }
                 return sendResult.success
                     ? { status: 'queued' }
                     : { status: 'failed', reason: sendResult.error || 'queue-rejected' };
             }
             return { status: 'suppressed', reason: 'empty-response' };
         }
-    ).finally(finishTurn);
+    )
+        .catch((error): ButlerOutcome => {
+            if (!input.household || deliveryStarted) throw error;
+            logEvent('household_generation_failed', { spaceId: input.spaceId, messageId: input.household.messageId });
+            return { status: 'suppressed', reason: 'generation-error' };
+        })
+        .finally(finishTurn);
 }
 
 export interface ButlerPhotoInput {

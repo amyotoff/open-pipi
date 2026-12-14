@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { makeChannelRuntimeMock } from '../test-helpers/channel-runtime-mock';
 
-async function loadButler(options: { task?: any; briefUrl?: string | null } = {}) {
+async function loadButler(options: { task?: any; briefUrl?: string | null; history?: unknown[] } = {}) {
     vi.resetModules();
 
-    const getRecentMessagesForSpace = vi.fn(() => []);
+    const getRecentMessagesForSpace = vi.fn(() => options.history ?? []);
     const storeMessage = vi.fn();
     const getResident = vi.fn(() => ({
         tg_id: '111',
@@ -156,6 +156,44 @@ afterEach(() => {
 });
 
 describe('agents/butler', () => {
+    it('links the question to the matching input only and surfaces missing household answers', async () => {
+        const mod = await loadButler({
+            history: [
+                { id: 'one', sender_id: '111', is_bot: 0, content: 'Earlier' },
+                { id: 'two', sender_id: '111', is_bot: 0, content: '10:30' },
+            ],
+        });
+        const request = {
+            channel: 'telegram',
+            channelRef: 'chat-1',
+            senderId: '111',
+            text: '10:30',
+            household: { messageId: 'two', followup: true, question: 'What time?' },
+        };
+        mod.mocks.processWithLLM.mockResolvedValueOnce({ text: 'Which day?' });
+        expect(await mod.handleButlerMessage(request)).toMatchObject({
+            status: 'queued',
+            question: true,
+            outboxId: 'brief-reply',
+        });
+        expect(mod.mocks.processWithLLM).toHaveBeenCalledWith(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    role: 'user',
+                    content: expect.stringContaining('[Replying to assistant: "What time?"]\n10:30'),
+                }),
+            ]),
+            expect.anything()
+        );
+        mod.mocks.processWithLLM.mockRejectedValueOnce(new Error('offline'));
+        expect(await mod.handleButlerMessage(request)).toEqual({ status: 'suppressed', reason: 'generation-error' });
+        mod.mocks.processWithLLM.mockResolvedValueOnce({ text: '[NO_SEND]' });
+        expect(await mod.handleButlerMessage(request)).toEqual({ status: 'no_send' });
+        expect(mod.mocks.sendMessageToChat).toHaveBeenCalledOnce();
+        mod.mocks.sendMessageToChat.mockRejectedValueOnce(new Error('delivery uncertain'));
+        await expect(mod.handleButlerMessage(request)).rejects.toThrow('delivery uncertain');
+    });
+
     it('routes simple messages through Ollama', async () => {
         const mod = await loadButler();
         await mod.handleButlerMessage(null, 'chat-1', '111', 'Спасибо');

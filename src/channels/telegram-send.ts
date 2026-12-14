@@ -51,14 +51,19 @@ async function pinTelegramMessage(
 export async function sendMessageToChat(chatId: string, text: string, opts?: MessageOptions): Promise<SendResult> {
     if (!TELEGRAM_BOT_TOKEN) return { success: true };
     const formatted = formatTelegramText(text);
+    const topic = opts?.threadId ? { message_thread_id: Number(opts.threadId) } : undefined;
+    if (topic && (!Number.isSafeInteger(topic.message_thread_id) || topic.message_thread_id <= 0))
+        return { success: false, error: 'Invalid Telegram topic' };
     try {
-        const sent = await bot.telegram.sendMessage(chatId, formatted.html, { parse_mode: 'HTML' });
+        const sent = await bot.telegram.sendMessage(chatId, formatted.html, { parse_mode: 'HTML', ...topic });
         await pinTelegramMessage(chatId, sent.message_id, opts);
         return { success: true, messageId: String(sent.message_id) };
     } catch (error) {
         console.error(`Failed to send to ${chatId}:`, error);
         try {
-            const sent = await bot.telegram.sendMessage(chatId, formatted.plain);
+            const sent = topic
+                ? await bot.telegram.sendMessage(chatId, formatted.plain, topic)
+                : await bot.telegram.sendMessage(chatId, formatted.plain);
             await pinTelegramMessage(chatId, sent.message_id, opts);
             return { success: true, messageId: String(sent.message_id) };
         } catch (fallbackError) {

@@ -67,7 +67,11 @@ async function loadGateway(options: LoadOptions = {}) {
     vi.doMock('../db', () => ({ storeMessage, updateVoiceTranscript, getSpace, getParticipantIdentity, logEvent }));
     vi.doMock('../core/voice-transcription', () => ({ transcribeVoice }));
     vi.doMock('../agents/butler', () => ({ handleButlerMessage, handleButlerPhoto }));
-    vi.doMock('../channels/runtime', () => ({ buildChannelPersonId, sendChannelMessageNow: sendChannelMessage }));
+    vi.doMock('../channels/runtime', () => ({
+        buildChannelPersonId,
+        sendChannelMessageNow: sendChannelMessage,
+        sendChannelMessage,
+    }));
     vi.doMock('../config', () => ({
         BOT_NAME_ALIASES: ['pipi', 'пипи', 'jeeves', 'jivs', 'дживс'],
         isHouseholdChat: vi.fn(() => options.isHouseholdChat ?? false),
@@ -111,6 +115,17 @@ async function loadGateway(options: LoadOptions = {}) {
     }));
     vi.doMock('../setup/dialogue-evidence', () => ({ markDialogueAccepted }));
 
+    vi.doMock('./outbox', () => ({
+        getOutboxEntry: (key: string) => ({
+            status: key === 'pending' ? 'queued' : 'sent',
+            endpoint_id: '123',
+            thread_id: '3',
+            transport: 'telegram',
+            space_id: 'telegram:123',
+            sent_at: '2025-01-01T10:00:00Z',
+        }),
+        readOutboxPayload: () => ({ content: { text: 'What time?' } }),
+    }));
     const gateway = await import('./message-gateway');
     const participation = await import('./participation');
     const { normalizeTelegramMessage } = await import('../transports/telegram/normalizer');
@@ -490,6 +505,104 @@ describe('gateway: household groups', () => {
             message: { message_id: 1, date: 1_760_000_000, text },
             chat: { id: 123, type: 'supergroup' },
         });
+
+    it.each(['pending', 'delivered'])(
+        'links one answer to a %s question only for the same person and topic',
+        async (status) => {
+            const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ isHouseholdChat: true });
+            let id = 0;
+            const send = (text: string, sender = 111, topic = 3, reply = false) =>
+                handleIncoming(
+                    normalizeTelegramMessage(
+                        telegramUpdate({
+                            message: {
+                                message_id: ++id,
+                                date: 1760000000,
+                                text,
+                                message_thread_id: topic,
+                                ...(reply
+                                    ? { reply_to_message: { message_id: 42, from: { id: 222 }, text: 'When?' } }
+                                    : {}),
+                            },
+                            from: { id: sender },
+                            chat: { id: 123, type: 'supergroup' },
+                        })
+                    )!
+                );
+            mocks.handleButlerMessage.mockResolvedValueOnce({ status: 'queued', question: true, outboxId: status });
+            await send('PiPi, help me');
+            await send('10:30', 222);
+            await send('10:30', 111, 4);
+            await send('10:30', 111, 3, true);
+            await send('10:30');
+            await send('10:35');
+            expect(mocks.handleButlerMessage).toHaveBeenCalledTimes(status === 'pending' ? 1 : 2);
+            if (status === 'delivered')
+                expect(mocks.handleButlerMessage.mock.calls[1][0].household).toMatchObject({
+                    followup: true,
+                    question: 'What time?',
+                });
+            expect(mocks.recordApprovalResponse).not.toHaveBeenCalled();
+        }
+    );
+
+    it('expires the follow-up window after five minutes', async () => {
+        vi.useFakeTimers();
+        try {
+            const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ isHouseholdChat: true });
+            const send = (text: string) =>
+                handleIncoming(
+                    normalizeTelegramMessage(
+                        telegramUpdate({
+                            message: { message_id: 1, date: 1760000000, text, message_thread_id: 3 },
+                            chat: { id: 123, type: 'supergroup' },
+                        })
+                    )!
+                );
+            mocks.handleButlerMessage.mockResolvedValueOnce({
+                status: 'queued',
+                question: true,
+                outboxId: 'delivered',
+            });
+            await send('PiPi, help');
+            vi.advanceTimersByTime(300000);
+            await send('10:30');
+            expect(mocks.handleButlerMessage).toHaveBeenCalledOnce();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([
+        { status: 'no_send' },
+        { status: 'suppressed', reason: 'empty-response' },
+        { status: 'failed', reason: 'unavailable' },
+    ])('queues one notice for %o without retrying the agent', async (outcome) => {
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ isHouseholdChat: true });
+        mocks.handleButlerMessage.mockResolvedValueOnce(outcome);
+        mocks.sendChannelMessage.mockResolvedValueOnce({ success: true });
+        await handleIncoming(normalizeTelegramMessage(householdUpdate('PiPi, help me'))!);
+        expect(mocks.handleButlerMessage).toHaveBeenCalledOnce();
+        expect(mocks.sendChannelMessage).toHaveBeenCalledExactlyOnceWith(
+            'telegram',
+            '123',
+            expect.stringContaining('check the result'),
+            expect.objectContaining({ idempotencyKey: expect.stringMatching(/^household-answer:/) })
+        );
+    });
+
+    it('keeps passive turns and policy suppression quiet', async () => {
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({
+            isHouseholdChat: true,
+            groupRelevant: true,
+        });
+        mocks.handleButlerMessage
+            .mockResolvedValueOnce({ status: 'no_send' })
+            .mockResolvedValueOnce({ status: 'suppressed', reason: 'channel-policy' });
+        await handleIncoming(normalizeTelegramMessage(householdUpdate('Nice day'))!);
+        await handleIncoming(normalizeTelegramMessage(householdUpdate('PiPi, help'))!);
+        expect(mocks.sendChannelMessage).not.toHaveBeenCalled();
+    });
 
     it('routes trigger messages to the assistant', async () => {
         const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ isHouseholdChat: true });
