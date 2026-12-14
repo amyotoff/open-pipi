@@ -160,6 +160,29 @@ describe('Telegram model outages', () => {
     );
 });
 
+describe('Telegram household follow-ups', () => {
+    it('uses the delivered question once in its topic and deduplicates replay', async () => {
+        const { markDeliverySent } = await import('./outbox');
+        const chat = -1000099,
+            thread = 324;
+        model.mockResolvedValueOnce(response('Which day?')).mockResolvedValueOnce(response('I will check Saturday.'));
+        await route(incoming('@pipi_bot, help plan a trip?', { chat, thread }));
+        const row = db.getDb().prepare('SELECT id, thread_id FROM outbox').get() as { id: string; thread_id: string };
+        expect(row.thread_id).toBe('324');
+        markDeliverySent(row.id);
+        const answer = incoming('Saturday', { chat, thread, id: 18 });
+        // The next Telegram update can be stamped earlier than the previous bot write.
+        answer.timestamp = new Date(Date.now() - 500).toISOString();
+        await route(answer);
+        await route(answer);
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(model.mock.calls[1][0].messages.at(-1)?.content).toContain(
+            '[Replying to assistant: "Which day?"]\nSaturday'
+        );
+        expect(queuedText()).toEqual(['Which day?', 'I will check Saturday.']);
+    });
+});
+
 describe('Telegram native message reactions', () => {
     it('sends a native heart for thanks, deduplicates replay and leaves other bindings alone', async () => {
         localModel.mockResolvedValueOnce({ text: '[[REACT:❤️]]\nВсегда пожалуйста!', fromOllama: true });

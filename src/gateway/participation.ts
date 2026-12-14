@@ -63,8 +63,39 @@ export function isEmotionalOrPersonal(text: string): boolean {
     return false;
 }
 
+export function hasGroupRequest(text: string): boolean {
+    return GROUP_REQUEST_TRIGGER_PATTERN.test(text);
+}
+
 export function hasPrimaryGroupTrigger(text: string): boolean {
     return GROUP_NAME_TRIGGER_PATTERN.test(text) || GROUP_REQUEST_TRIGGER_PATTERN.test(text);
+}
+
+// Keep only delivery references, never a second copy of household messages.
+const dialogueWindow = 5 * 60_000;
+const dialogues = new Map<string, { at: number; outboxId: string; question: boolean }>();
+
+export function rememberDialogue(key: string, outboxId: string, question: boolean) {
+    const at = Date.now();
+    for (const [k, entry] of dialogues) if (at - entry.at >= dialogueWindow) dialogues.delete(k);
+    dialogues.set(key, { at, outboxId, question });
+}
+
+export function recentDialogue(key: string) {
+    const entry = dialogues.get(key);
+    if (entry && Date.now() - entry.at < dialogueWindow) return entry;
+    dialogues.delete(key);
+}
+
+export function isDialogueFollowup(text: string) {
+    const value = text.trim();
+    return (
+        value.length <= 160 &&
+        (/^(?:what|when|who|where|why|how|and|а|и|как|почему|что|где|когда|сколько)(?!\p{L}).*\?$/iu.test(value) ||
+            /^(?:please |да,? |а )?(?:check|look up|show|add|save|проверь|запиши|внеси|покажи|добавь|уточни|поищи)(?!\p{L})/iu.test(
+                value
+            ))
+    );
 }
 
 export function isExternalGroupEnabled(rawPolicy: string | null | undefined): boolean {
@@ -138,4 +169,5 @@ export async function shouldHandlePrimaryGroupMessage(
 /** Test seam: the passive-reply cooldown is process state, not database state. */
 export function resetPassiveGroupCooldowns(): void {
     lastPassiveGroupReplyAt.clear();
+    dialogues.clear();
 }
