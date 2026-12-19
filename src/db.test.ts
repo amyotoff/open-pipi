@@ -34,6 +34,45 @@ describe('db module', () => {
         expect(integrity).toBe('ok');
     });
 
+    it('marks direct chats that only ever held a refusal as DENIED, and leaves working chats alone', async () => {
+        const dbModule = await loadDbModule();
+        dbModule.initDatabase();
+
+        const direct = (ref: string) =>
+            dbModule.upsertSpace({
+                id: `telegram:${ref}`,
+                kind: 'direct_chat',
+                title: ref,
+                channel: 'telegram',
+                external_ref: ref,
+            });
+        const say = (ref: string, id: string, content: string, isBot = 0) =>
+            dbModule.storeMessage({
+                id,
+                space_id: `telegram:${ref}`,
+                chat_jid: ref,
+                sender_tg_id: isBot ? 'bot' : ref,
+                content,
+                timestamp: new Date().toISOString(),
+                is_bot: isBot,
+            });
+
+        direct('stranger');
+        say('stranger', 's-1', '[ACCESS_DENIED_DIRECT_CONTACT]');
+        say('stranger', 's-2', 'Sorry. I only work with approved users.', 1);
+        direct('owner');
+        say('owner', 'o-1', 'Hi');
+        direct('let-in-later');
+        say('let-in-later', 'l-1', '[ACCESS_DENIED_DIRECT_CONTACT]');
+        say('let-in-later', 'l-2', 'Thanks for adding me');
+
+        expect(dbModule.markRefusedDirectSpacesDenied()).toBe(1);
+        expect(dbModule.getSpace('telegram:stranger')?.status).toBe('DENIED');
+        expect(dbModule.getSpace('telegram:owner')?.status).toBe('ACTIVE');
+        expect(dbModule.getSpace('telegram:let-in-later')?.status).toBe('ACTIVE');
+        expect(dbModule.listSpaces('ACTIVE').map((space) => space.id)).not.toContain('telegram:stranger');
+    });
+
     it('upserts and retrieves residents', async () => {
         const dbModule = await loadDbModule();
         dbModule.initDatabase();

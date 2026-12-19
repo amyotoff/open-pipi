@@ -23,6 +23,7 @@ type LoadOptions = {
     resolvedImage?: { base64: string; mimeType: string } | null;
     unknownEndpoint?: boolean;
     dialogueEvidenceThrows?: boolean;
+    spaceStatus?: string;
 };
 
 async function loadGateway(options: LoadOptions = {}) {
@@ -64,7 +65,19 @@ async function loadGateway(options: LoadOptions = {}) {
           })
         : vi.fn();
 
-    vi.doMock('../db', () => ({ storeMessage, updateVoiceTranscript, getSpace, getParticipantIdentity, logEvent }));
+    const upsertSpace = vi.fn();
+    const ensureDefaultAssistantTasksForSpace = vi.fn();
+    const registerScheduledTasks = vi.fn();
+    vi.doMock('../db', () => ({
+        storeMessage,
+        updateVoiceTranscript,
+        getSpace,
+        getParticipantIdentity,
+        logEvent,
+        upsertSpace,
+        DENIED_SPACE_STATUS: 'DENIED',
+    }));
+    vi.doMock('../core/tasks', () => ({ ensureDefaultAssistantTasksForSpace, registerScheduledTasks }));
     vi.doMock('../core/voice-transcription', () => ({ transcribeVoice }));
     vi.doMock('../agents/butler', () => ({ handleButlerMessage, handleButlerPhoto }));
     vi.doMock('../channels/runtime', () => ({
@@ -96,7 +109,11 @@ async function loadGateway(options: LoadOptions = {}) {
         }
         return {
             binding: null,
-            space: { id: `${message.transport}:${message.endpoint.id}`, policy_json: options.spacePolicyJson ?? null },
+            space: {
+                id: `${message.transport}:${message.endpoint.id}`,
+                policy_json: options.spacePolicyJson ?? null,
+                status: options.spaceStatus ?? 'ACTIVE',
+            },
             source: options.unknownEndpoint ? 'bootstrapped' : 'binding',
         };
     });
@@ -152,6 +169,9 @@ async function loadGateway(options: LoadOptions = {}) {
             executeApprovedToolContinuations,
             logEvent,
             markDialogueAccepted,
+            upsertSpace,
+            ensureDefaultAssistantTasksForSpace,
+            registerScheduledTasks,
         },
     };
 }
@@ -466,6 +486,41 @@ describe('gateway: space creation', () => {
         expect(mocks.storeMessage).toHaveBeenCalledWith(
             expect.objectContaining({ content: '[ACCESS_DENIED_DIRECT_CONTACT]' })
         );
+    });
+
+    it("keeps a refused stranger's direct chat out of the active spaces, so no tasks are seeded there", async () => {
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({
+            isOwner: false,
+            unknownEndpoint: true,
+        });
+
+        await handleIncoming(normalizeTelegramMessage(telegramUpdate())!);
+
+        expect(mocks.upsertSpace).toHaveBeenCalledWith(
+            expect.objectContaining({ id: 'telegram:123', status: 'DENIED' })
+        );
+        expect(mocks.ensureDefaultAssistantTasksForSpace).not.toHaveBeenCalled();
+    });
+
+    it('brings a refused chat back to work once its sender is allowed', async () => {
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway({ spaceStatus: 'DENIED' });
+
+        await handleIncoming(normalizeTelegramMessage(telegramUpdate())!);
+
+        expect(mocks.upsertSpace).toHaveBeenCalledWith(
+            expect.objectContaining({ id: 'telegram:123', status: 'ACTIVE' })
+        );
+        expect(mocks.ensureDefaultAssistantTasksForSpace).toHaveBeenCalledWith('telegram:123');
+        expect(mocks.registerScheduledTasks).toHaveBeenCalled();
+        expect(mocks.handleButlerMessage).toHaveBeenCalled();
+    });
+
+    it("leaves an owner's active chat alone", async () => {
+        const { handleIncoming, normalizeTelegramMessage, mocks } = await loadGateway();
+
+        await handleIncoming(normalizeTelegramMessage(telegramUpdate())!);
+
+        expect(mocks.upsertSpace).not.toHaveBeenCalled();
     });
 });
 

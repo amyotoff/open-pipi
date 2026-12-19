@@ -11,6 +11,7 @@ import {
     getTask,
     linkProjectTarget,
     listTasks,
+    markRefusedDirectSpacesDenied,
     recordTaskRun,
     storeMessage,
     Task,
@@ -827,6 +828,8 @@ export function ensureDefaultAssistantTasks(chatId: string): void {
 }
 
 export function ensureDefaultAssistantTasksForActiveSpaces(): number {
+    // A refused stranger's direct chat must not get the pack's tasks.
+    markRefusedDirectSpacesDenied();
     let reseeded = 0;
     for (const space of listSpaces('ACTIVE')) {
         ensureDefaultAssistantTasksForSpace(space.id);
