@@ -23,7 +23,7 @@ You should receive a response within 48 hours.
 
 ### 1. Access Control
 
-Only Telegram users listed in `OWNER_TG_IDS` can interact with the bot. Non-owners are rejected, and startup fails if `OWNER_TG_IDS` is empty unless `BOOTSTRAP_OWNER_MODE=true` is explicitly enabled for first-time setup.
+Only Telegram users listed in `OWNER_TG_IDS` can interact with the bot. Non-owners are rejected, and startup fails if `OWNER_TG_IDS` is empty unless `BOOTSTRAP_OWNER_MODE=true` is explicitly enabled for first-time setup. A refused direct chat is kept only as a record of the refusal: it is stored with status `DENIED`, so no pack tasks are seeded or run there, and it becomes active again once its sender is allowed.
 
 ### 2. Shell Command Isolation
 `src/utils/shell.ts` restricts commands to an allowlist of safe network diagnostic tools. Shell operators (`;`, `&&`, `|`, `` ` ``, `$()`) are blocked.

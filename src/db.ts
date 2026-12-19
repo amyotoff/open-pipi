@@ -1887,6 +1887,39 @@ export function updateSpaceStatus(spaceId: string, status: 'ACTIVE' | 'ARCHIVED'
     upsertSpace({ ...existing, status });
 }
 
+/**
+ * Status of a direct chat whose sender was refused. The space exists only so
+ * the refusal is on record: nothing is scheduled there and no sweep visits it.
+ * It turns ACTIVE again once its sender is allowed.
+ */
+export const DENIED_SPACE_STATUS = 'DENIED';
+
+/**
+ * Earlier versions left a refused direct chat ACTIVE, so every start seeded the
+ * pack's tasks into it and they ran there. Mark such chats DENIED: an ACTIVE
+ * direct chat in which nobody but the bot ever got past the refusal.
+ */
+export function markRefusedDirectSpacesDenied(): number {
+    const result = getDb()
+        .prepare(
+            `UPDATE spaces SET status = ?, updated_at = ?
+             WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE'
+               AND kind = 'direct_chat'
+               AND EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.space_id = spaces.id AND m.content = '[ACCESS_DENIED_DIRECT_CONTACT]'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages m
+                   WHERE m.space_id = spaces.id
+                     AND COALESCE(m.is_bot, 0) = 0
+                     AND COALESCE(m.content, '') != '[ACCESS_DENIED_DIRECT_CONTACT]'
+               )`
+        )
+        .run(DENIED_SPACE_STATUS, new Date().toISOString());
+    return result.changes;
+}
+
 export function updateSpacePolicy(spaceId: string, patch: Record<string, unknown>): void {
     const existing = getSpace(spaceId);
     if (!existing) return;

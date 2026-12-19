@@ -16,6 +16,8 @@ import {
     logEvent,
     storeMessage,
     updateVoiceTranscript,
+    upsertSpace,
+    DENIED_SPACE_STATUS,
     type Space,
 } from '../db';
 import { isOwner } from '../config';
@@ -353,9 +355,24 @@ export async function handleIncoming(message: IncomingMessage, options?: HandleI
                         participantId: participant.participantId,
                         content: '[ACCESS_DENIED_DIRECT_CONTACT]',
                     });
+                    // The refusal needed a space to be recorded in, but a stranger's
+                    // chat must not become a working space: on start the scheduler
+                    // seeds the pack's tasks into every ACTIVE space and runs them.
+                    if (String(space.status || 'ACTIVE').toUpperCase() === 'ACTIVE') {
+                        upsertSpace({ ...space, status: DENIED_SPACE_STATUS });
+                    }
                     await reply(message, ACCESS_DENIED_REPLY, options);
                 }
                 return;
+            }
+
+            // Someone refused earlier has since been allowed: their chat works again.
+            if (String(space.status || '').toUpperCase() === DENIED_SPACE_STATUS) {
+                upsertSpace({ ...space, status: 'ACTIVE' });
+                space.status = 'ACTIVE';
+                const { ensureDefaultAssistantTasksForSpace, registerScheduledTasks } = await import('../core/tasks');
+                ensureDefaultAssistantTasksForSpace(space.id);
+                registerScheduledTasks();
             }
 
             const participant = resolveParticipant(message, space.id);
